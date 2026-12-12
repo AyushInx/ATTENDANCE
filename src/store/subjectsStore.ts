@@ -39,6 +39,12 @@ interface SubjectsState {
 
   loadSubjects: () => void;
   loadHolidays: () => void;
+  refreshSyncedSlices: (applied: {
+    subjectsChanged: boolean;
+    slotsChanged: boolean;
+    holidaysChanged: boolean;
+    affectedSubjectClientIds: string[];
+  }) => Promise<void>;
   addSubject: (data: {
     name: string;
     color: string;
@@ -181,6 +187,44 @@ export const useSubjectsStore = create<SubjectsState>((set, get) => ({
   loadHolidays: () => {
     const h = queries.getAllHolidays();
     set({ holidays: h });
+  },
+
+  refreshSyncedSlices: async (applied) => {
+    if (applied.holidaysChanged) {
+      get().loadHolidays();
+    }
+
+    if (applied.subjectsChanged) {
+      get().loadSubjects();
+    } else if (applied.affectedSubjectClientIds.length > 0) {
+      const affectedSet = new Set(applied.affectedSubjectClientIds);
+      const dbSubjects = queries
+        .getAllSubjects(true)
+        .filter((s) => affectedSet.has(s.clientId));
+      const refreshedByClient = new Map<string, SubjectWithStats>(
+        dbSubjects.map((s) => [s.clientId, enrichSubject(s)])
+      );
+
+      set((state) => {
+        const nextActive = state.subjects
+          .filter((s) => !affectedSet.has(s.clientId))
+          .concat(
+            Array.from(refreshedByClient.values()).filter((s) => !s.archived)
+          )
+          .sort((a, b) => a.name.localeCompare(b.name));
+        const nextArchived = state.archivedSubjects
+          .filter((s) => !affectedSet.has(s.clientId))
+          .concat(
+            Array.from(refreshedByClient.values()).filter((s) => s.archived)
+          )
+          .sort((a, b) => a.name.localeCompare(b.name));
+        return { subjects: nextActive, archivedSubjects: nextArchived };
+      });
+    }
+
+    if (applied.subjectsChanged || applied.slotsChanged) {
+      await get().resyncNotifications();
+    }
   },
 
   addSubject: (data) => {

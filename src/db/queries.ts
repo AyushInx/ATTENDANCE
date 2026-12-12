@@ -1147,6 +1147,437 @@ export function restoreAllData(
   });
 }
 
+export interface IncomingSyncChange {
+  entity: SyncEntityType;
+  clientId: string;
+  op: SyncOpType;
+  serverSeq: number;
+  data: Record<string, unknown>;
+}
+
+export interface AppliedSyncChangesResult {
+  subjectsChanged: boolean;
+  slotsChanged: boolean;
+  holidaysChanged: boolean;
+  affectedSubjectClientIds: string[];
+}
+
+const SYNC_ENTITY_ORDER: Record<SyncEntityType, number> = {
+  subject: 0,
+  class_slot: 1,
+  attendance_record: 2,
+  holiday: 3,
+};
+
+function shouldApplyIncomingOverLocal(
+  incomingOp: SyncOpType,
+  incomingUpdatedAt: number,
+  localRow: { updatedAt: number; deletedAt: number | null } | undefined,
+  pendingOutbox: SyncOutboxItem | undefined
+): boolean {
+  if (pendingOutbox && pendingOutbox.updatedAt >= incomingUpdatedAt) {
+    return false;
+  }
+  if (!localRow) return true;
+  if (incomingUpdatedAt > localRow.updatedAt) return true;
+  if (incomingUpdatedAt < localRow.updatedAt) return false;
+  if (incomingOp === 'delete' && localRow.deletedAt === null) return false;
+  if (incomingOp === 'upsert' && localRow.deletedAt !== null) return true;
+  return false;
+}
+
+export function applyIncomingChanges(
+  changes: IncomingSyncChange[]
+): AppliedSyncChangesResult {
+  const result: AppliedSyncChangesResult = {
+    subjectsChanged: false,
+    slotsChanged: false,
+    holidaysChanged: false,
+    affectedSubjectClientIds: [],
+  };
+  if (changes.length === 0) return result;
+
+  const sqlite = getSqlite();
+  const db = getDb();
+  const affectedSet = new Set<string>();
+
+  const ordered = [...changes].sort(
+    (a, b) =>
+      SYNC_ENTITY_ORDER[a.entity] - SYNC_ENTITY_ORDER[b.entity] ||
+      a.serverSeq - b.serverSeq
+  );
+
+  sqlite.withTransactionSync(() => {
+    const outboxRows = db.select().from(syncOutbox).all();
+    const pendingByClientId = new Map<string, SyncOutboxItem>();
+    for (const row of outboxRows) {
+      pendingByClientId.set(row.clientId, {
+        opId: row.opId,
+        entity: row.entity,
+        clientId: row.clientId,
+        op: row.op,
+        data: JSON.parse(row.data) as Record<string, unknown>,
+        updatedAt: row.updatedAt,
+      });
+    }
+
+    for (const change of ordered) {
+      const data = change.data ?? {};
+      const incomingUpdatedAt =
+        typeof data.updatedAt === 'number' && Number.isFinite(data.updatedAt)
+          ? data.updatedAt
+          : Date.now();
+      const incomingDeletedAt =
+        change.op === 'delete'
+          ? typeof data.deletedAt === 'number' && Number.isFinite(data.deletedAt)
+            ? data.deletedAt
+            : incomingUpdatedAt
+          : null;
+      const pending = pendingByClientId.get(change.clientId);
+
+      if (change.entity === 'subject') {
+        const local = db
+          .select()
+          .from(subjects)
+          .where(eq(subjects.clientId, change.clientId))
+          .get();
+        if (
+          !shouldApplyIncomingOverLocal(
+            change.op,
+            incomingUpdatedAt,
+            local,
+            pending
+          )
+        ) {
+          continue;
+        }
+        if (pending && incomingUpdatedAt > pending.updatedAt) {
+          db.delete(syncOutbox).where(eq(syncOutbox.opId, pending.opId)).run();
+          pendingByClientId.delete(change.clientId);
+        }
+        if (local) {
+          db.update(subjects)
+            .set({
+              name: typeof data.name === 'string' ? data.name : local.name,
+              color: typeof data.color === 'string' ? data.color : local.color,
+              colorTint:
+                typeof data.colorTint === 'string'
+                  ? data.colorTint
+                  : local.colorTint,
+              teacher:
+                typeof data.teacher === 'string' ? data.teacher : local.teacher,
+              room: typeof data.room === 'string' ? data.room : local.room,
+              target: typeof data.target === 'number' ? data.target : local.target,
+              type:
+                data.type === 'lecture' ||
+                data.type === 'lab' ||
+                data.type === 'tutorial'
+                  ? data.type
+                  : local.type,
+              initialPresent:
+                typeof data.initialPresent === 'number'
+                  ? data.initialPresent
+                  : local.initialPresent,
+              initialAbsent:
+                typeof data.initialAbsent === 'number'
+                  ? data.initialAbsent
+                  : local.initialAbsent,
+              startDate:
+                data.startDate === null || typeof data.startDate === 'string'
+                  ? data.startDate
+                  : local.startDate,
+              archived:
+                typeof data.archived === 'boolean'
+                  ? data.archived
+                  : local.archived,
+              createdAt:
+                typeof data.createdAt === 'string'
+                  ? data.createdAt
+                  : local.createdAt,
+              updatedAt: incomingUpdatedAt,
+              deletedAt: incomingDeletedAt,
+            })
+            .where(eq(subjects.id, local.id))
+            .run();
+        } else {
+          db.insert(subjects)
+            .values({
+              clientId: change.clientId,
+              name: typeof data.name === 'string' ? data.name : 'Subject',
+              color: typeof data.color === 'string' ? data.color : '#8B67D6',
+              colorTint:
+                typeof data.colorTint === 'string' ? data.colorTint : '#EDE6FB',
+              teacher: typeof data.teacher === 'string' ? data.teacher : '',
+              room: typeof data.room === 'string' ? data.room : '',
+              target: typeof data.target === 'number' ? data.target : 75,
+              type:
+                data.type === 'lecture' ||
+                data.type === 'lab' ||
+                data.type === 'tutorial'
+                  ? data.type
+                  : 'lecture',
+              initialPresent:
+                typeof data.initialPresent === 'number' ? data.initialPresent : 0,
+              initialAbsent:
+                typeof data.initialAbsent === 'number' ? data.initialAbsent : 0,
+              startDate:
+                data.startDate === null || typeof data.startDate === 'string'
+                  ? data.startDate
+                  : null,
+              archived: Boolean(data.archived),
+              createdAt: typeof data.createdAt === 'string' ? data.createdAt : '',
+              updatedAt: incomingUpdatedAt,
+              deletedAt: incomingDeletedAt,
+            })
+            .run();
+        }
+        result.subjectsChanged = true;
+        affectedSet.add(change.clientId);
+      } else if (change.entity === 'class_slot') {
+        const subjectClientId =
+          typeof data.subjectClientId === 'string' ? data.subjectClientId : '';
+        if (!subjectClientId) continue;
+        const parentSubject = db
+          .select()
+          .from(subjects)
+          .where(eq(subjects.clientId, subjectClientId))
+          .get();
+        if (!parentSubject) continue;
+
+        const local = db
+          .select()
+          .from(classSlots)
+          .where(eq(classSlots.clientId, change.clientId))
+          .get();
+        if (
+          !shouldApplyIncomingOverLocal(
+            change.op,
+            incomingUpdatedAt,
+            local,
+            pending
+          )
+        ) {
+          continue;
+        }
+        if (pending && incomingUpdatedAt > pending.updatedAt) {
+          db.delete(syncOutbox).where(eq(syncOutbox.opId, pending.opId)).run();
+          pendingByClientId.delete(change.clientId);
+        }
+        if (local) {
+          db.update(classSlots)
+            .set({
+              subjectId: parentSubject.id,
+              subjectClientId,
+              weekday:
+                typeof data.weekday === 'number' ? data.weekday : local.weekday,
+              startTime:
+                typeof data.startTime === 'string'
+                  ? data.startTime
+                  : local.startTime,
+              endTime:
+                typeof data.endTime === 'string' ? data.endTime : local.endTime,
+              updatedAt: incomingUpdatedAt,
+              deletedAt: incomingDeletedAt,
+            })
+            .where(eq(classSlots.id, local.id))
+            .run();
+        } else {
+          db.insert(classSlots)
+            .values({
+              clientId: change.clientId,
+              subjectId: parentSubject.id,
+              subjectClientId,
+              weekday: typeof data.weekday === 'number' ? data.weekday : 0,
+              startTime:
+                typeof data.startTime === 'string' ? data.startTime : '08:00',
+              endTime: typeof data.endTime === 'string' ? data.endTime : '09:00',
+              updatedAt: incomingUpdatedAt,
+              deletedAt: incomingDeletedAt,
+            })
+            .run();
+        }
+        result.slotsChanged = true;
+        affectedSet.add(subjectClientId);
+      } else if (change.entity === 'attendance_record') {
+        const subjectClientId =
+          typeof data.subjectClientId === 'string' ? data.subjectClientId : '';
+        if (!subjectClientId) continue;
+        const parentSubject = db
+          .select()
+          .from(subjects)
+          .where(eq(subjects.clientId, subjectClientId))
+          .get();
+        if (!parentSubject) continue;
+
+        const slotClientId =
+          typeof data.slotClientId === 'string' ? data.slotClientId : null;
+        const parentSlot = slotClientId
+          ? db
+              .select()
+              .from(classSlots)
+              .where(eq(classSlots.clientId, slotClientId))
+              .get()
+          : undefined;
+
+        const local = db
+          .select()
+          .from(attendanceRecords)
+          .where(eq(attendanceRecords.clientId, change.clientId))
+          .get();
+        if (
+          !shouldApplyIncomingOverLocal(
+            change.op,
+            incomingUpdatedAt,
+            local,
+            pending
+          )
+        ) {
+          continue;
+        }
+        if (pending && incomingUpdatedAt > pending.updatedAt) {
+          db.delete(syncOutbox).where(eq(syncOutbox.opId, pending.opId)).run();
+          pendingByClientId.delete(change.clientId);
+        }
+
+        const dateVal = typeof data.date === 'string' ? data.date : local?.date ?? '';
+        if (incomingDeletedAt === null && slotClientId !== null) {
+          const dup = db
+            .select()
+            .from(attendanceRecords)
+            .where(
+              and(
+                eq(attendanceRecords.subjectClientId, subjectClientId),
+                eq(attendanceRecords.slotClientId, slotClientId),
+                eq(attendanceRecords.date, dateVal),
+                isNull(attendanceRecords.deletedAt)
+              )
+            )
+            .get();
+          if (dup && dup.clientId !== change.clientId) {
+            if (dup.updatedAt > incomingUpdatedAt) {
+              continue;
+            }
+            db.update(attendanceRecords)
+              .set({ deletedAt: incomingUpdatedAt, updatedAt: incomingUpdatedAt })
+              .where(eq(attendanceRecords.id, dup.id))
+              .run();
+          }
+        }
+
+        if (local) {
+          db.update(attendanceRecords)
+            .set({
+              subjectId: parentSubject.id,
+              subjectClientId,
+              slotId: parentSlot?.id ?? null,
+              slotClientId,
+              date: dateVal,
+              status:
+                data.status === 'present' ||
+                data.status === 'absent' ||
+                data.status === 'no_class'
+                  ? data.status
+                  : local.status,
+              isExtra:
+                typeof data.isExtra === 'boolean' ? data.isExtra : local.isExtra,
+              note: typeof data.note === 'string' ? data.note : local.note,
+              updatedAt: incomingUpdatedAt,
+              deletedAt: incomingDeletedAt,
+            })
+            .where(eq(attendanceRecords.id, local.id))
+            .run();
+        } else {
+          db.insert(attendanceRecords)
+            .values({
+              clientId: change.clientId,
+              subjectId: parentSubject.id,
+              subjectClientId,
+              slotId: parentSlot?.id ?? null,
+              slotClientId,
+              date: dateVal,
+              status:
+                data.status === 'present' ||
+                data.status === 'absent' ||
+                data.status === 'no_class'
+                  ? data.status
+                  : 'present',
+              isExtra: Boolean(data.isExtra),
+              note: typeof data.note === 'string' ? data.note : '',
+              updatedAt: incomingUpdatedAt,
+              deletedAt: incomingDeletedAt,
+            })
+            .run();
+        }
+        affectedSet.add(subjectClientId);
+      } else if (change.entity === 'holiday') {
+        const local = db
+          .select()
+          .from(holidays)
+          .where(eq(holidays.clientId, change.clientId))
+          .get();
+        if (
+          !shouldApplyIncomingOverLocal(
+            change.op,
+            incomingUpdatedAt,
+            local,
+            pending
+          )
+        ) {
+          continue;
+        }
+        if (pending && incomingUpdatedAt > pending.updatedAt) {
+          db.delete(syncOutbox).where(eq(syncOutbox.opId, pending.opId)).run();
+          pendingByClientId.delete(change.clientId);
+        }
+
+        const dateVal = typeof data.date === 'string' ? data.date : local?.date ?? '';
+        if (incomingDeletedAt === null && dateVal) {
+          const dup = db
+            .select()
+            .from(holidays)
+            .where(and(eq(holidays.date, dateVal), isNull(holidays.deletedAt)))
+            .get();
+          if (dup && dup.clientId !== change.clientId) {
+            if (dup.updatedAt > incomingUpdatedAt) {
+              continue;
+            }
+            db.update(holidays)
+              .set({ deletedAt: incomingUpdatedAt, updatedAt: incomingUpdatedAt })
+              .where(eq(holidays.id, dup.id))
+              .run();
+          }
+        }
+
+        if (local) {
+          db.update(holidays)
+            .set({
+              date: dateVal,
+              reason: typeof data.reason === 'string' ? data.reason : local.reason,
+              updatedAt: incomingUpdatedAt,
+              deletedAt: incomingDeletedAt,
+            })
+            .where(eq(holidays.id, local.id))
+            .run();
+        } else {
+          db.insert(holidays)
+            .values({
+              clientId: change.clientId,
+              date: dateVal,
+              reason: typeof data.reason === 'string' ? data.reason : '',
+              updatedAt: incomingUpdatedAt,
+              deletedAt: incomingDeletedAt,
+            })
+            .run();
+        }
+        result.holidaysChanged = true;
+      }
+    }
+  });
+
+  result.affectedSubjectClientIds = Array.from(affectedSet);
+  return result;
+}
+
 export function clearAllData(): void {
   const sqlite = getSqlite();
   const db = getDb();

@@ -1,5 +1,5 @@
 /// <reference types="jest" />
-import type { DatabaseBackupPayload } from '../db/queries';
+import type { DatabaseBackupPayload, IncomingSyncChange } from '../db/queries';
 import type { SyncEntityType, SyncOutboxItem } from '../db/schema';
 import {
   clearSyncMetadata,
@@ -27,7 +27,11 @@ const mockLocalData: { payload: DatabaseBackupPayload } = {
   },
 };
 
-function addMockOutboxOp(clientId = 'rec-1', entity: SyncEntityType = 'attendance_record', updatedAt = Date.now()) {
+function addMockOutboxOp(
+  clientId = 'rec-1',
+  entity: SyncEntityType = 'attendance_record',
+  updatedAt = Date.now()
+) {
   mockOpCounter += 1;
   mockOutbox.set(clientId, {
     opId: `op-${mockOpCounter}`,
@@ -54,9 +58,17 @@ const mockClearAllData = jest.fn(() => {
     holidays: [],
   };
 });
+const mockApplyIncomingChanges = jest.fn((_changes: IncomingSyncChange[]) => ({
+  subjectsChanged: false,
+  slotsChanged: false,
+  holidaysChanged: false,
+  affectedSubjectClientIds: [],
+}));
+const mockPurgeAckedTombstones = jest.fn(() => 0);
 const mockLoadSubjects = jest.fn();
 const mockLoadHolidays = jest.fn();
 const mockResyncNotifications = jest.fn().mockResolvedValue(undefined);
+const mockRefreshSyncedSlices = jest.fn().mockResolvedValue(undefined);
 
 jest.mock('react-native', () => ({
   Platform: { OS: 'android' },
@@ -86,6 +98,9 @@ jest.mock('../db/queries', () => ({
   exportAllData: () => mockExportAllData(),
   restoreAllData: (payload: DatabaseBackupPayload) => mockRestoreAllData(payload),
   clearAllData: () => mockClearAllData(),
+  applyIncomingChanges: (changes: IncomingSyncChange[]) =>
+    mockApplyIncomingChanges(changes),
+  purgeAckedTombstones: () => mockPurgeAckedTombstones(),
   getOutboxCount: () => mockOutbox.size,
   getOutboxItems: (limit = 200) => Array.from(mockOutbox.values()).slice(0, limit),
   removeOutboxOpsByIds: (opIds: string[]) => {
@@ -112,6 +127,7 @@ jest.mock('../store/subjectsStore', () => ({
         loadSubjects: mockLoadSubjects,
         loadHolidays: mockLoadHolidays,
         resyncNotifications: mockResyncNotifications,
+        refreshSyncedSlices: mockRefreshSyncedSlices,
       }),
       setState: jest.fn(),
     }
@@ -126,7 +142,7 @@ function jsonResponse(body: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
-describe('cloudSync', () => {
+describe('cloudSync v2 engine', () => {
   beforeEach(async () => {
     jest.clearAllMocks();
     mockStorage.clear();
@@ -152,15 +168,25 @@ describe('cloudSync', () => {
     jest.useFakeTimers();
 
     let resolveFirstFetch!: (res: Response) => void;
-    let fetchCalls = 0;
-    global.fetch = jest.fn(() => {
-      fetchCalls += 1;
-      if (fetchCalls === 1) {
-        return new Promise<Response>((resolve) => {
-          resolveFirstFetch = resolve;
-        });
+    let deltaCalls = 0;
+    global.fetch = jest.fn((url: string) => {
+      if (url.includes('/api/sync/delta')) {
+        deltaCalls += 1;
+        const body = JSON.parse(
+          String(((global.fetch as jest.Mock).mock.calls[deltaCalls - 1][1] as RequestInit).body)
+        ) as { ops: SyncOutboxItem[] };
+        const ackedOpIds = body.ops.map((o) => o.opId);
+        if (deltaCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstFetch = () =>
+              resolve(jsonResponse({ ackedOpIds, newCursor: 1, hasMore: false, changes: [] }, 200));
+          });
+        }
+        return Promise.resolve(
+          jsonResponse({ ackedOpIds, newCursor: 2, hasMore: false, changes: [] }, 200)
+        );
       }
-      return Promise.resolve(jsonResponse({ version: 2 }, 200));
+      return Promise.resolve(jsonResponse({ newCursor: 2, hasMore: false, changes: [] }, 200));
     }) as jest.Mock;
 
     addMockOutboxOp('rec-1');
@@ -175,23 +201,23 @@ describe('cloudSync', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(fetchCalls).toBe(1);
+    expect(deltaCalls).toBe(1);
 
     addMockOutboxOp('rec-1');
     syncOutboxChanged();
     const inFlightResult = syncNow();
-    expect(fetchCalls).toBe(1);
+    expect(deltaCalls).toBe(1);
 
-    resolveFirstFetch(jsonResponse({ version: 1 }, 200));
+    resolveFirstFetch(undefined as unknown as Response);
     await Promise.all([p1, p2, p3, inFlightResult]);
 
-    expect(fetchCalls).toBe(2);
+    expect(deltaCalls).toBe(2);
     expect(useSyncStore.getState().isDirty).toBe(false);
     expect(useSyncStore.getState().status).toBe('synced');
-    expect(useSyncStore.getState().serverVersion).toBe(2);
+    expect(useSyncStore.getState().cursor).toBe(2);
   });
 
-  it('preserves dirty on 401 (stops retrying, sets authExpired) and on 5xx (sets offline, schedules retry)', async () => {
+  it('preserves outbox on 401 (stops retrying, sets authExpired) and on 5xx (sets offline, schedules retry)', async () => {
     jest.useFakeTimers();
 
     addMockOutboxOp('rec-1');
@@ -220,171 +246,117 @@ describe('cloudSync', () => {
     expect((global.fetch as jest.Mock).mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('pushes before pulling on startup and aborts pull if push fails', async () => {
+  it('pushes outbox before pulling on startup and loops paginated pulls until hasMore=false', async () => {
     addMockOutboxOp('rec-1');
     addMockOutboxOp('rec-2');
     useSyncStore.getState().setSyncState({ isInitialized: false });
 
-    const callMethods: string[] = [];
-    global.fetch = jest.fn(async (_url: string, init?: RequestInit) => {
-      callMethods.push(init?.method ?? 'GET');
-      if (init?.method === 'POST') {
+    const endpoints: string[] = [];
+    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+      endpoints.push(url);
+      if (url.includes('/api/sync/delta')) {
         return jsonResponse({ message: 'down' }, 503);
       }
-      return jsonResponse({ payload: { version: 2, exportedAt: '2026-12-01', subjects: [], classSlots: [], attendanceRecords: [], holidays: [] }, version: 1 }, 200);
+      return jsonResponse({ newCursor: 0, hasMore: false, changes: [] }, 200);
     }) as jest.Mock;
 
     const failedStart = await syncOnSessionStart();
     expect(failedStart).toEqual({ ok: false, status: 503 });
-    expect(callMethods).toEqual(['POST']);
-    expect(mockRestoreAllData).not.toHaveBeenCalled();
+    expect(endpoints).toHaveLength(1);
+    expect(endpoints[0]).toContain('/api/sync/delta');
+    expect(mockApplyIncomingChanges).not.toHaveBeenCalled();
 
-    callMethods.length = 0;
-    global.fetch = jest.fn(async (_url: string, init?: RequestInit) => {
-      callMethods.push(init?.method ?? 'GET');
-      if (init?.method === 'POST') {
-        return jsonResponse({ version: 3 }, 200);
+    endpoints.length = 0;
+    let pullPage = 0;
+    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+      endpoints.push(url);
+      if (url.includes('/api/sync/delta')) {
+        const body = JSON.parse(String(init?.body)) as { ops: SyncOutboxItem[] };
+        return jsonResponse({
+          ackedOpIds: body.ops.map((o) => o.opId),
+          newCursor: 2,
+          hasMore: false,
+          changes: [],
+        }, 200);
       }
-      return jsonResponse({
-        payload: {
-          version: 2,
-          exportedAt: '2026-12-01T00:00:00.000Z',
-          subjects: [],
-          classSlots: [],
-          attendanceRecords: [],
-          holidays: [],
-        },
-        version: 3,
-      }, 200);
+      pullPage += 1;
+      if (pullPage === 1) {
+        return jsonResponse({
+          newCursor: 3,
+          hasMore: true,
+          changes: [
+            {
+              entity: 'holiday',
+              clientId: 'hol-1',
+              op: 'upsert',
+              serverSeq: 3,
+              data: { clientId: 'hol-1', date: '2026-12-25', reason: 'Xmas', updatedAt: 100 },
+            },
+          ],
+        }, 200);
+      }
+      return jsonResponse({ newCursor: 4, hasMore: false, changes: [] }, 200);
     }) as jest.Mock;
 
     const okStart = await syncOnSessionStart();
     expect(okStart).toEqual({ ok: true, status: 200 });
-    expect(callMethods).toEqual(['POST', 'GET']);
+    expect(endpoints[0]).toContain('/api/sync/delta');
+    expect(endpoints[1]).toContain('/api/sync/pull?cursor=2');
+    expect(endpoints[2]).toContain('/api/sync/pull?cursor=3');
+    expect(mockApplyIncomingChanges).toHaveBeenCalledTimes(1);
     expect(useSyncStore.getState().isDirty).toBe(false);
-    expect(useSyncStore.getState().serverVersion).toBe(3);
+    expect(useSyncStore.getState().cursor).toBe(4);
+    expect(mockStorage.get('sync_delta_cursor_v2')).toBe('4');
   });
 
-  it('merges non-conflicting server and local items on 409 without integer ID collisions and re-pushes', async () => {
-    addMockOutboxOp('s-local-1', 'subject');
-    useSyncStore.getState().setSyncState({ serverVersion: 1, isDirty: true, pendingCount: 1 });
-    mockLocalData.payload = {
-      version: 2,
-      exportedAt: '2026-12-01T00:00:00.000Z',
-      subjects: [
-        {
-          id: 1,
-          clientId: 's-local-1',
-          name: 'Pathology',
-          color: '#E8D57E',
-          colorTint: '#FBF4D6',
-          teacher: '',
-          room: 'LH 5',
-          target: 75,
-          type: 'lecture',
-          initialPresent: 0,
-          initialAbsent: 0,
-          startDate: null,
-          archived: false,
-          createdAt: '2026-12-01',
-        },
-      ],
-      classSlots: [{ id: 1, subjectId: 1, weekday: 1, startTime: '08:00', endTime: '09:00' }],
-      attendanceRecords: [
-        { id: 1, slotId: 1, subjectId: 1, date: '2026-12-01', status: 'present', isExtra: false, note: '' },
-      ],
-      holidays: [],
-    };
+  it('does not remove a newly coalesced outbox op if a mutation happens while push is in flight', async () => {
+    let resolveFirstPost!: () => void;
+    const sentBatches: string[][] = [];
+    let callNum = 0;
 
-    const serverPayload: DatabaseBackupPayload = {
-      version: 2,
-      exportedAt: '2026-12-01T00:00:00.000Z',
-      subjects: [
-        {
-          id: 1,
-          clientId: 's-server-1',
-          name: 'Microbiology',
-          color: '#D4A5D0',
-          colorTint: '#F5E8F4',
-          teacher: '',
-          room: 'LH 3',
-          target: 75,
-          type: 'lecture',
-          initialPresent: 0,
-          initialAbsent: 0,
-          startDate: null,
-          archived: false,
-          createdAt: '2026-12-01',
-        },
-      ],
-      classSlots: [{ id: 1, subjectId: 1, weekday: 2, startTime: '10:00', endTime: '11:00' }],
-      attendanceRecords: [
-        { id: 1, slotId: 1, subjectId: 1, date: '2026-12-02', status: 'absent', isExtra: false, note: '' },
-      ],
-      holidays: [{ id: 1, date: '2026-12-25', reason: 'Christmas' }],
-    };
+    global.fetch = jest.fn((_url: string, init?: RequestInit) => {
+      callNum += 1;
+      const body = JSON.parse(String(init?.body)) as { ops: SyncOutboxItem[] };
+      const opIds = body.ops.map((o) => o.opId);
+      sentBatches.push(opIds);
 
-    let postCount = 0;
-    const postedBodies: { baseVersion?: number; payload: DatabaseBackupPayload }[] = [];
-    global.fetch = jest.fn(async (_url: string, init?: RequestInit) => {
-      postCount += 1;
-      const body = JSON.parse(String(init?.body)) as { baseVersion?: number; payload: DatabaseBackupPayload };
-      postedBodies.push(body);
-      if (postCount === 1) {
-        return jsonResponse({ message: 'version conflict', version: 2, payload: serverPayload }, 409);
+      if (callNum === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirstPost = () =>
+            resolve(
+              jsonResponse(
+                { ackedOpIds: opIds, newCursor: 1, hasMore: false, changes: [] },
+                200
+              )
+            );
+        });
       }
-      return jsonResponse({ version: 3 }, 200);
+      return Promise.resolve(jsonResponse({ message: 'offline on second' }, 503));
     }) as jest.Mock;
 
-    const res = await syncNow({ immediate: true });
-    expect(res).toEqual({ ok: true, status: 200 });
-    expect(postCount).toBe(2);
-    expect(postedBodies[0].baseVersion).toBe(1);
-    expect(postedBodies[1].baseVersion).toBe(2);
-
-    const merged = mockLocalData.payload;
-    expect(merged.subjects.map((s) => s.name)).toEqual(['Pathology', 'Microbiology']);
-    expect(new Set(merged.subjects.map((s) => s.id)).size).toBe(2);
-    expect(merged.classSlots).toHaveLength(2);
-    expect(new Set(merged.classSlots.map((s) => s.id)).size).toBe(2);
-    expect(merged.attendanceRecords).toHaveLength(2);
-    expect(new Set(merged.attendanceRecords.map((r) => r.id)).size).toBe(2);
-    const micro = merged.subjects.find((s) => s.name === 'Microbiology')!;
-    const microRec = merged.attendanceRecords.find((r) => r.date === '2026-12-02')!;
-    expect(microRec.subjectId).toBe(micro.id);
-    expect(merged.holidays).toHaveLength(1);
-    expect(useSyncStore.getState().serverVersion).toBe(3);
-    expect(useSyncStore.getState().isDirty).toBe(false);
-  });
-
-  it('does not clear outbox if a mutation happens while push is in flight', async () => {
-    let resolveFirstPost!: (res: Response) => void;
-    global.fetch = jest.fn(() => {
-      return new Promise<Response>((resolve) => {
-        resolveFirstPost = resolve;
-      });
-    }) as jest.Mock;
-
-    addMockOutboxOp('rec-1');
+    addMockOutboxOp('rec-1', 'attendance_record', 100);
     syncOutboxChanged();
     const firstPush = pushCloudData();
 
-    addMockOutboxOp('rec-1');
+    addMockOutboxOp('rec-1', 'attendance_record', 200);
     syncOutboxChanged();
-    resolveFirstPost(jsonResponse({ version: 1 }, 200));
+    resolveFirstPost();
 
     const res = await firstPush;
-    expect(res).toEqual({ ok: true, status: 200 });
+    expect(res).toEqual({ ok: false, status: 503 });
+    expect(sentBatches).toEqual([['op-1'], ['op-2']]);
     expect(useSyncStore.getState().isDirty).toBe(true);
     expect(mockOutbox.size).toBe(1);
-    expect(useSyncStore.getState().serverVersion).toBe(1);
+    expect(mockOutbox.get('rec-1')?.opId).toBe('op-2');
+    expect(useSyncStore.getState().cursor).toBe(1);
   });
 
-  it('blocks login as different userId when local outbox is non-empty until user confirms discard', async () => {
+  it('blocks login as different userId when local outbox is non-empty until confirmed, then clears outbox and cursor', async () => {
     mockStorage.set(
       'auth_user',
       JSON.stringify({ id: 'user-1', name: 'Swarnim', email: 'user1@example.com', token: 'expired' })
     );
+    mockStorage.set('sync_delta_cursor_v2', '42');
     addMockOutboxOp('rec-1');
     syncOutboxChanged();
     await initializeSyncState();
@@ -404,8 +376,11 @@ describe('cloudSync', () => {
     expect(mockClearAllData).not.toHaveBeenCalled();
     expect(useSyncStore.getState().isDirty).toBe(true);
 
-    useAuthStore.getState().cancelAccountSwitch();
-    expect(useAuthStore.getState().pendingAccountSwitch).toBeNull();
-    expect(useSyncStore.getState().isDirty).toBe(true);
+    const confirmed = await useAuthStore.getState().confirmAccountSwitch();
+    expect(confirmed).toBe(true);
+    expect(mockOutbox.size).toBe(0);
+    expect(useSyncStore.getState().isDirty).toBe(false);
+    expect(useSyncStore.getState().cursor).toBe(0);
+    expect(mockStorage.get('sync_delta_cursor_v2')).toBeUndefined();
   });
 });

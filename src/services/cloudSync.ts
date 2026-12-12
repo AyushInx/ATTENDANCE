@@ -3,14 +3,17 @@ import { Platform } from 'react-native';
 import { create } from 'zustand';
 import { API_BASE_URL } from '../config/api';
 import {
+  applyIncomingChanges,
   clearOutbox,
   enqueueAllActiveToOutbox,
   exportAllData,
   getOutboxCount,
   getOutboxItems,
+  purgeAckedTombstones,
   removeOutboxOpsByIds,
   restoreAllData,
   type DatabaseBackupPayload,
+  type IncomingSyncChange,
 } from '../db/queries';
 import { useAuthStore } from '../store/authStore';
 import { useSubjectsStore } from '../store/subjectsStore';
@@ -26,6 +29,7 @@ interface SyncStoreState {
   status: SyncStatusState;
   isDirty: boolean;
   pendingCount: number;
+  cursor: number;
   serverVersion: number;
   isInitialized: boolean;
   setSyncState: (patch: Partial<SyncStoreState>) => void;
@@ -34,15 +38,25 @@ interface SyncStoreState {
 const LEGACY_SYNC_DIRTY_KEY = 'sync_dirty_flag_v1';
 const LEGACY_SYNC_PENDING_COUNT_KEY = 'sync_pending_count_v1';
 const SYNC_VERSION_KEY = 'sync_server_version_v1';
+const SYNC_CURSOR_KEY = 'sync_delta_cursor_v2';
 
 const DEBOUNCE_MS = 600;
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30000;
+const DELTA_BATCH_LIMIT = 200;
+const DELTA_PULL_LIMIT = 500;
+const REFRESH_THROTTLE_MS = 3000;
+const MAX_CONFLICT_RETRIES = 2;
+
+export function isSyncV2Enabled(): boolean {
+  return process.env.EXPO_PUBLIC_SYNC_V2 !== 'false';
+}
 
 export const useSyncStore = create<SyncStoreState>((set) => ({
   status: 'synced',
   isDirty: false,
   pendingCount: 0,
+  cursor: 0,
   serverVersion: 0,
   isInitialized: false,
   setSyncState: (patch) => set(patch),
@@ -56,9 +70,7 @@ let inFlightPull: Promise<SyncResult> | null = null;
 let pendingRerun = false;
 let retryAttempt = 0;
 let lastPullAt = 0;
-
-const REFRESH_THROTTLE_MS = 3000;
-const MAX_CONFLICT_RETRIES = 2;
+let serverKillSwitchActive = false;
 
 async function readStorageItem(key: string): Promise<string | null> {
   if (Platform.OS === 'web') {
@@ -120,12 +132,14 @@ export function syncOutboxChanged(): void {
 export async function initializeSyncState(): Promise<{
   isDirty: boolean;
   pendingCount: number;
+  cursor: number;
   serverVersion: number;
 }> {
   try {
-    const [legacyDirtyRaw, versionRaw] = await Promise.all([
+    const [legacyDirtyRaw, versionRaw, cursorRaw] = await Promise.all([
       readStorageItem(LEGACY_SYNC_DIRTY_KEY),
       readStorageItem(SYNC_VERSION_KEY),
+      readStorageItem(SYNC_CURSOR_KEY),
     ]);
 
     let pendingCount = getOutboxCount();
@@ -145,18 +159,22 @@ export async function initializeSyncState(): Promise<{
     const parsedVersion = Number(versionRaw);
     const serverVersion =
       Number.isFinite(parsedVersion) && parsedVersion >= 0 ? parsedVersion : 0;
+    const parsedCursor = Number(cursorRaw);
+    const cursor =
+      Number.isFinite(parsedCursor) && parsedCursor >= 0 ? parsedCursor : 0;
 
     useSyncStore.getState().setSyncState({
       isDirty,
       pendingCount,
+      cursor,
       serverVersion,
       status: isDirty ? 'offline' : 'synced',
       isInitialized: true,
     });
-    return { isDirty, pendingCount, serverVersion };
+    return { isDirty, pendingCount, cursor, serverVersion };
   } catch {
     useSyncStore.getState().setSyncState({ isInitialized: true });
-    return { isDirty: false, pendingCount: 0, serverVersion: 0 };
+    return { isDirty: false, pendingCount: 0, cursor: 0, serverVersion: 0 };
   }
 }
 
@@ -178,6 +196,8 @@ export async function clearSyncMetadata(): Promise<void> {
   }
   pendingRerun = false;
   retryAttempt = 0;
+  lastPullAt = 0;
+  serverKillSwitchActive = false;
 
   try {
     clearOutbox();
@@ -188,6 +208,7 @@ export async function clearSyncMetadata(): Promise<void> {
     status: 'synced',
     isDirty: false,
     pendingCount: 0,
+    cursor: 0,
     serverVersion: 0,
   });
 
@@ -195,12 +216,18 @@ export async function clearSyncMetadata(): Promise<void> {
     removeStorageItem(LEGACY_SYNC_DIRTY_KEY),
     removeStorageItem(LEGACY_SYNC_PENDING_COUNT_KEY),
     removeStorageItem(SYNC_VERSION_KEY),
-  ]).catch(() => { });
+    removeStorageItem(SYNC_CURSOR_KEY),
+  ]).catch(() => {});
 }
 
 async function persistServerVersion(version: number): Promise<void> {
   useSyncStore.getState().setSyncState({ serverVersion: version });
   await writeStorageItem(SYNC_VERSION_KEY, String(version)).catch(() => {});
+}
+
+async function persistCursor(cursor: number): Promise<void> {
+  useSyncStore.getState().setSyncState({ cursor });
+  await writeStorageItem(SYNC_CURSOR_KEY, String(cursor)).catch(() => {});
 }
 
 function clearTimers(): void {
@@ -233,8 +260,146 @@ function scheduleRetry(): void {
 
   retryTimer = setTimeout(() => {
     retryTimer = null;
-    syncNow({ immediate: true }).catch(() => { });
+    syncNow({ immediate: true }).catch(() => {});
   }, delay);
+}
+
+async function pullDeltaLoop(initialHasMore = true): Promise<SyncResult> {
+  const { user, token } = useAuthStore.getState();
+  if (!user || !token) {
+    return { ok: false, status: 401 };
+  }
+
+  const base = API_BASE_URL.replace(/\/+$/, '');
+  let cursor = useSyncStore.getState().cursor;
+  let hasMore = initialHasMore;
+
+  while (hasMore) {
+    const res = await fetch(
+      `${base}/api/sync/pull?cursor=${encodeURIComponent(String(cursor))}&limit=${DELTA_PULL_LIMIT}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+
+    if (res.status === 401) {
+      clearTimers();
+      useSyncStore.getState().setSyncState({ status: 'authExpired' });
+      return { ok: false, status: 401 };
+    }
+
+    if (res.status === 410 || res.status === 503) {
+      const body = (await res.json().catch(() => ({}))) as { syncV2Disabled?: boolean };
+      if (body.syncV2Disabled) {
+        serverKillSwitchActive = true;
+        return pullV1Blob();
+      }
+    }
+
+    if (!res.ok) {
+      useSyncStore.getState().setSyncState({ status: 'offline' });
+      return { ok: false, status: res.status };
+    }
+
+    const data = (await res.json()) as {
+      newCursor?: number;
+      hasMore?: boolean;
+      changes?: IncomingSyncChange[];
+    };
+
+    const changes = Array.isArray(data.changes) ? data.changes : [];
+    if (changes.length > 0) {
+      const applied = applyIncomingChanges(changes);
+      await useSubjectsStore.getState().refreshSyncedSlices(applied);
+    }
+
+    const nextCursor =
+      typeof data.newCursor === 'number' && Number.isFinite(data.newCursor)
+        ? data.newCursor
+        : cursor;
+    cursor = nextCursor;
+    await persistCursor(nextCursor);
+    hasMore = Boolean(data.hasMore);
+  }
+
+  lastPullAt = Date.now();
+  if (getOutboxCount() === 0) {
+    try {
+      purgeAckedTombstones();
+    } catch {
+    }
+  }
+  refreshOutboxState();
+  return { ok: true, status: 200 };
+}
+
+async function pullV1Blob(): Promise<SyncResult> {
+  const { user, token } = useAuthStore.getState();
+  if (!user || !token) {
+    return { ok: false, status: 401 };
+  }
+
+  if (getOutboxCount() > 0) {
+    refreshOutboxState();
+    return { ok: true, status: 200 };
+  }
+
+  useSyncStore.getState().setSyncState({ status: 'syncing' });
+
+  try {
+    const base = API_BASE_URL.replace(/\/+$/, '');
+    const res = await fetch(`${base}/api/sync`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (res.status === 401) {
+      useSyncStore.getState().setSyncState({ status: 'authExpired' });
+      return { ok: false, status: 401 };
+    }
+
+    if (!res.ok) {
+      useSyncStore.getState().setSyncState({ status: 'offline' });
+      return { ok: false, status: res.status };
+    }
+
+    const data = (await res.json()) as {
+      payload?: DatabaseBackupPayload | null;
+      version?: number;
+    };
+
+    const serverVersion =
+      typeof data.version === 'number' && Number.isFinite(data.version)
+        ? data.version
+        : useSyncStore.getState().serverVersion;
+
+    if (getOutboxCount() > 0) {
+      await persistServerVersion(serverVersion);
+      refreshOutboxState();
+      return { ok: true, status: res.status };
+    }
+
+    if (data.payload && Array.isArray(data.payload.subjects)) {
+      restoreAllData(data.payload);
+      useSubjectsStore.getState().loadSubjects();
+      useSubjectsStore.getState().loadHolidays();
+      await useSubjectsStore.getState().resyncNotifications();
+    }
+
+    lastPullAt = Date.now();
+    await persistServerVersion(serverVersion);
+    refreshOutboxState();
+    return { ok: true, status: res.status };
+  } catch (err) {
+    console.warn('Pull cloud data failed (working offline):', err);
+    useSyncStore.getState().setSyncState({ status: 'offline' });
+    return { ok: false, status: 0 };
+  }
 }
 
 export async function pullCloudData(): Promise<SyncResult> {
@@ -256,56 +421,10 @@ export async function pullCloudData(): Promise<SyncResult> {
     useSyncStore.getState().setSyncState({ status: 'syncing' });
 
     try {
-      const base = API_BASE_URL.replace(/\/+$/, '');
-      const res = await fetch(`${base}/api/sync`, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-
-      if (res.status === 401) {
-        useSyncStore.getState().setSyncState({ status: 'authExpired' });
-        return { ok: false, status: 401 };
+      if (!isSyncV2Enabled() || serverKillSwitchActive) {
+        return await pullV1Blob();
       }
-
-      if (!res.ok) {
-        useSyncStore.getState().setSyncState({ status: 'offline' });
-        return { ok: false, status: res.status };
-      }
-
-      const data = (await res.json()) as {
-        payload?: DatabaseBackupPayload | null;
-        version?: number;
-      };
-
-      const serverVersion =
-        typeof data.version === 'number' && Number.isFinite(data.version)
-          ? data.version
-          : useSyncStore.getState().serverVersion;
-
-      if (getOutboxCount() > 0) {
-        await persistServerVersion(serverVersion);
-        refreshOutboxState();
-        return { ok: true, status: res.status };
-      }
-
-      if (data.payload && Array.isArray(data.payload.subjects)) {
-        if (getOutboxCount() > 0) {
-          await persistServerVersion(serverVersion);
-          refreshOutboxState();
-          return { ok: true, status: res.status };
-        }
-        restoreAllData(data.payload);
-        useSubjectsStore.getState().loadSubjects();
-        useSubjectsStore.getState().loadHolidays();
-        await useSubjectsStore.getState().resyncNotifications();
-      }
-
-      lastPullAt = Date.now();
-      await persistServerVersion(serverVersion);
-      refreshOutboxState();
-      return { ok: true, status: res.status };
+      return await pullDeltaLoop(true);
     } catch (err) {
       console.warn('Pull cloud data failed (working offline):', err);
       useSyncStore.getState().setSyncState({ status: 'offline' });
@@ -426,7 +545,7 @@ function mergeBackupPayloads(
   };
 }
 
-export async function pushCloudData(conflictAttempt = 0): Promise<SyncResult> {
+async function pushV1Blob(conflictAttempt = 0): Promise<SyncResult> {
   const { user, token, pendingAccountSwitch } = useAuthStore.getState();
   if (!user || !token) {
     return { ok: false, status: 401 };
@@ -491,7 +610,7 @@ export async function pushCloudData(conflictAttempt = 0): Promise<SyncResult> {
       }
 
       if (conflictAttempt < MAX_CONFLICT_RETRIES) {
-        return pushCloudData(conflictAttempt + 1);
+        return pushV1Blob(conflictAttempt + 1);
       }
       useSyncStore.getState().setSyncState({ status: 'offline' });
       return { ok: false, status: 409 };
@@ -519,6 +638,120 @@ export async function pushCloudData(conflictAttempt = 0): Promise<SyncResult> {
     return { ok: true, status: res.status };
   } catch (err) {
     console.warn('Push cloud data failed (working offline):', err);
+    useSyncStore.getState().setSyncState({ status: 'offline' });
+    return { ok: false, status: 0 };
+  }
+}
+
+export async function pushCloudData(): Promise<SyncResult> {
+  const { user, token, pendingAccountSwitch } = useAuthStore.getState();
+  if (!user || !token) {
+    return { ok: false, status: 401 };
+  }
+  if (pendingAccountSwitch) {
+    return { ok: false, status: 409 };
+  }
+
+  if (!isSyncV2Enabled() || serverKillSwitchActive) {
+    return pushV1Blob();
+  }
+
+  useSyncStore.getState().setSyncState({ status: 'syncing' });
+  const base = API_BASE_URL.replace(/\/+$/, '');
+
+  try {
+    let hasMoreFromDelta = false;
+
+    do {
+      const batch = getOutboxItems(DELTA_BATCH_LIMIT);
+      if (batch.length === 0) break;
+
+      const cursor = useSyncStore.getState().cursor;
+      const res = await fetch(`${base}/api/sync/delta`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          cursor,
+          ops: batch.map((op) => ({
+            opId: op.opId,
+            entity: op.entity,
+            clientId: op.clientId,
+            op: op.op,
+            updatedAt: op.updatedAt,
+            data: op.data,
+          })),
+        }),
+      });
+
+      if (res.status === 401) {
+        clearTimers();
+        useSyncStore.getState().setSyncState({ status: 'authExpired' });
+        return { ok: false, status: 401 };
+      }
+
+      if (res.status === 410 || res.status === 503) {
+        const errBody = (await res.json().catch(() => ({}))) as { syncV2Disabled?: boolean };
+        if (errBody.syncV2Disabled) {
+          serverKillSwitchActive = true;
+          return pushV1Blob();
+        }
+      }
+
+      if (!res.ok) {
+        useSyncStore.getState().setSyncState({ status: 'offline' });
+        return { ok: false, status: res.status };
+      }
+
+      const data = (await res.json()) as {
+        ackedOpIds?: string[];
+        newCursor?: number;
+        hasMore?: boolean;
+        changes?: IncomingSyncChange[];
+      };
+
+      const ackedOpIds = Array.isArray(data.ackedOpIds) ? data.ackedOpIds : [];
+      if (ackedOpIds.length > 0) {
+        removeOutboxOpsByIds(ackedOpIds);
+      }
+
+      const changes = Array.isArray(data.changes) ? data.changes : [];
+      if (changes.length > 0) {
+        const applied = applyIncomingChanges(changes);
+        await useSubjectsStore.getState().refreshSyncedSlices(applied);
+      }
+
+      const nextCursor =
+        typeof data.newCursor === 'number' && Number.isFinite(data.newCursor)
+          ? data.newCursor
+          : cursor;
+      await persistCursor(nextCursor);
+      refreshOutboxState();
+
+      hasMoreFromDelta = Boolean(data.hasMore);
+    } while (getOutboxCount() > 0);
+
+    if (hasMoreFromDelta) {
+      const pullRes = await pullDeltaLoop(true);
+      if (!pullRes.ok) return pullRes;
+    }
+
+    retryAttempt = 0;
+    lastPullAt = Date.now();
+    if (getOutboxCount() === 0) {
+      try {
+        purgeAckedTombstones();
+      } catch {
+      }
+    } else {
+      pendingRerun = true;
+    }
+    refreshOutboxState();
+    return { ok: true, status: 200 };
+  } catch (err) {
+    console.warn('Delta push failed (working offline):', err);
     useSyncStore.getState().setSyncState({ status: 'offline' });
     return { ok: false, status: 0 };
   }

@@ -1074,6 +1074,373 @@ export function restoreAllData(
   writeStore(store);
 }
 
+export interface IncomingSyncChange {
+  entity: SyncEntityType;
+  clientId: string;
+  op: SyncOpType;
+  serverSeq: number;
+  data: Record<string, unknown>;
+}
+
+export interface AppliedSyncChangesResult {
+  subjectsChanged: boolean;
+  slotsChanged: boolean;
+  holidaysChanged: boolean;
+  affectedSubjectClientIds: string[];
+}
+
+const SYNC_ENTITY_ORDER: Record<SyncEntityType, number> = {
+  subject: 0,
+  class_slot: 1,
+  attendance_record: 2,
+  holiday: 3,
+};
+
+function shouldApplyIncomingOverLocal(
+  incomingOp: SyncOpType,
+  incomingUpdatedAt: number,
+  localRow: { updatedAt: number; deletedAt: number | null } | undefined,
+  pendingOutbox: SyncOutboxItem | undefined
+): boolean {
+  if (pendingOutbox && pendingOutbox.updatedAt >= incomingUpdatedAt) {
+    return false;
+  }
+  if (!localRow) return true;
+  if (incomingUpdatedAt > localRow.updatedAt) return true;
+  if (incomingUpdatedAt < localRow.updatedAt) return false;
+  if (incomingOp === 'delete' && localRow.deletedAt === null) return false;
+  if (incomingOp === 'upsert' && localRow.deletedAt !== null) return true;
+  return false;
+}
+
+export function applyIncomingChanges(
+  changes: IncomingSyncChange[]
+): AppliedSyncChangesResult {
+  const result: AppliedSyncChangesResult = {
+    subjectsChanged: false,
+    slotsChanged: false,
+    holidaysChanged: false,
+    affectedSubjectClientIds: [],
+  };
+  if (changes.length === 0) return result;
+
+  const store = readStore();
+  const affectedSet = new Set<string>();
+  const pendingByClientId = new Map<string, SyncOutboxItem>(
+    store.syncOutbox.map((item) => [item.clientId, item])
+  );
+
+  const ordered = [...changes].sort(
+    (a, b) =>
+      SYNC_ENTITY_ORDER[a.entity] - SYNC_ENTITY_ORDER[b.entity] ||
+      a.serverSeq - b.serverSeq
+  );
+
+  let dirty = false;
+
+  for (const change of ordered) {
+    const data = change.data ?? {};
+    const incomingUpdatedAt =
+      typeof data.updatedAt === 'number' && Number.isFinite(data.updatedAt)
+        ? data.updatedAt
+        : Date.now();
+    const incomingDeletedAt =
+      change.op === 'delete'
+        ? typeof data.deletedAt === 'number' && Number.isFinite(data.deletedAt)
+          ? data.deletedAt
+          : incomingUpdatedAt
+        : null;
+    const pending = pendingByClientId.get(change.clientId);
+
+    if (change.entity === 'subject') {
+      const idx = store.subjects.findIndex((s) => s.clientId === change.clientId);
+      const local = idx >= 0 ? store.subjects[idx] : undefined;
+      if (
+        !shouldApplyIncomingOverLocal(change.op, incomingUpdatedAt, local, pending)
+      ) {
+        continue;
+      }
+      if (pending && incomingUpdatedAt > pending.updatedAt) {
+        store.syncOutbox = store.syncOutbox.filter((o) => o.opId !== pending.opId);
+        pendingByClientId.delete(change.clientId);
+      }
+      if (local) {
+        store.subjects[idx] = {
+          ...local,
+          name: typeof data.name === 'string' ? data.name : local.name,
+          color: typeof data.color === 'string' ? data.color : local.color,
+          colorTint:
+            typeof data.colorTint === 'string' ? data.colorTint : local.colorTint,
+          teacher: typeof data.teacher === 'string' ? data.teacher : local.teacher,
+          room: typeof data.room === 'string' ? data.room : local.room,
+          target: typeof data.target === 'number' ? data.target : local.target,
+          type:
+            data.type === 'lecture' ||
+            data.type === 'lab' ||
+            data.type === 'tutorial'
+              ? data.type
+              : local.type,
+          initialPresent:
+            typeof data.initialPresent === 'number'
+              ? data.initialPresent
+              : local.initialPresent,
+          initialAbsent:
+            typeof data.initialAbsent === 'number'
+              ? data.initialAbsent
+              : local.initialAbsent,
+          startDate:
+            data.startDate === null || typeof data.startDate === 'string'
+              ? data.startDate
+              : local.startDate,
+          archived:
+            typeof data.archived === 'boolean' ? data.archived : local.archived,
+          createdAt:
+            typeof data.createdAt === 'string' ? data.createdAt : local.createdAt,
+          updatedAt: incomingUpdatedAt,
+          deletedAt: incomingDeletedAt,
+        };
+      } else {
+        store.subjects.push({
+          id: store.nextIds.subjects++,
+          clientId: change.clientId,
+          name: typeof data.name === 'string' ? data.name : 'Subject',
+          color: typeof data.color === 'string' ? data.color : '#8B67D6',
+          colorTint:
+            typeof data.colorTint === 'string' ? data.colorTint : '#EDE6FB',
+          teacher: typeof data.teacher === 'string' ? data.teacher : '',
+          room: typeof data.room === 'string' ? data.room : '',
+          target: typeof data.target === 'number' ? data.target : 75,
+          type:
+            data.type === 'lecture' ||
+            data.type === 'lab' ||
+            data.type === 'tutorial'
+              ? data.type
+              : 'lecture',
+          initialPresent:
+            typeof data.initialPresent === 'number' ? data.initialPresent : 0,
+          initialAbsent:
+            typeof data.initialAbsent === 'number' ? data.initialAbsent : 0,
+          startDate:
+            data.startDate === null || typeof data.startDate === 'string'
+              ? data.startDate
+              : null,
+          archived: Boolean(data.archived),
+          createdAt: typeof data.createdAt === 'string' ? data.createdAt : '',
+          updatedAt: incomingUpdatedAt,
+          deletedAt: incomingDeletedAt,
+        });
+      }
+      dirty = true;
+      result.subjectsChanged = true;
+      affectedSet.add(change.clientId);
+    } else if (change.entity === 'class_slot') {
+      const subjectClientId =
+        typeof data.subjectClientId === 'string' ? data.subjectClientId : '';
+      if (!subjectClientId) continue;
+      const parentSubject = store.subjects.find(
+        (s) => s.clientId === subjectClientId
+      );
+      if (!parentSubject) continue;
+
+      const idx = store.classSlots.findIndex(
+        (sl) => sl.clientId === change.clientId
+      );
+      const local = idx >= 0 ? store.classSlots[idx] : undefined;
+      if (
+        !shouldApplyIncomingOverLocal(change.op, incomingUpdatedAt, local, pending)
+      ) {
+        continue;
+      }
+      if (pending && incomingUpdatedAt > pending.updatedAt) {
+        store.syncOutbox = store.syncOutbox.filter((o) => o.opId !== pending.opId);
+        pendingByClientId.delete(change.clientId);
+      }
+      if (local) {
+        store.classSlots[idx] = {
+          ...local,
+          subjectId: parentSubject.id,
+          subjectClientId,
+          weekday: typeof data.weekday === 'number' ? data.weekday : local.weekday,
+          startTime:
+            typeof data.startTime === 'string' ? data.startTime : local.startTime,
+          endTime: typeof data.endTime === 'string' ? data.endTime : local.endTime,
+          updatedAt: incomingUpdatedAt,
+          deletedAt: incomingDeletedAt,
+        };
+      } else {
+        store.classSlots.push({
+          id: store.nextIds.classSlots++,
+          clientId: change.clientId,
+          subjectId: parentSubject.id,
+          subjectClientId,
+          weekday: typeof data.weekday === 'number' ? data.weekday : 0,
+          startTime:
+            typeof data.startTime === 'string' ? data.startTime : '08:00',
+          endTime: typeof data.endTime === 'string' ? data.endTime : '09:00',
+          updatedAt: incomingUpdatedAt,
+          deletedAt: incomingDeletedAt,
+        });
+      }
+      dirty = true;
+      result.slotsChanged = true;
+      affectedSet.add(subjectClientId);
+    } else if (change.entity === 'attendance_record') {
+      const subjectClientId =
+        typeof data.subjectClientId === 'string' ? data.subjectClientId : '';
+      if (!subjectClientId) continue;
+      const parentSubject = store.subjects.find(
+        (s) => s.clientId === subjectClientId
+      );
+      if (!parentSubject) continue;
+
+      const slotClientId =
+        typeof data.slotClientId === 'string' ? data.slotClientId : null;
+      const parentSlot = slotClientId
+        ? store.classSlots.find((sl) => sl.clientId === slotClientId)
+        : undefined;
+
+      const idx = store.attendanceRecords.findIndex(
+        (r) => r.clientId === change.clientId
+      );
+      const local = idx >= 0 ? store.attendanceRecords[idx] : undefined;
+      if (
+        !shouldApplyIncomingOverLocal(change.op, incomingUpdatedAt, local, pending)
+      ) {
+        continue;
+      }
+      if (pending && incomingUpdatedAt > pending.updatedAt) {
+        store.syncOutbox = store.syncOutbox.filter((o) => o.opId !== pending.opId);
+        pendingByClientId.delete(change.clientId);
+      }
+
+      const dateVal = typeof data.date === 'string' ? data.date : local?.date ?? '';
+      if (incomingDeletedAt === null && slotClientId !== null) {
+        const dupIdx = store.attendanceRecords.findIndex(
+          (r) =>
+            r.deletedAt === null &&
+            r.clientId !== change.clientId &&
+            r.subjectClientId === subjectClientId &&
+            r.slotClientId === slotClientId &&
+            r.date === dateVal
+        );
+        if (dupIdx >= 0) {
+          if (store.attendanceRecords[dupIdx].updatedAt > incomingUpdatedAt) {
+            continue;
+          }
+          store.attendanceRecords[dupIdx] = {
+            ...store.attendanceRecords[dupIdx],
+            deletedAt: incomingUpdatedAt,
+            updatedAt: incomingUpdatedAt,
+          };
+        }
+      }
+
+      if (local) {
+        store.attendanceRecords[idx] = {
+          ...local,
+          subjectId: parentSubject.id,
+          subjectClientId,
+          slotId: parentSlot?.id ?? null,
+          slotClientId,
+          date: dateVal,
+          status:
+            data.status === 'present' ||
+            data.status === 'absent' ||
+            data.status === 'no_class'
+              ? data.status
+              : local.status,
+          isExtra:
+            typeof data.isExtra === 'boolean' ? data.isExtra : local.isExtra,
+          note: typeof data.note === 'string' ? data.note : local.note,
+          updatedAt: incomingUpdatedAt,
+          deletedAt: incomingDeletedAt,
+        };
+      } else {
+        store.attendanceRecords.push({
+          id: store.nextIds.attendanceRecords++,
+          clientId: change.clientId,
+          subjectId: parentSubject.id,
+          subjectClientId,
+          slotId: parentSlot?.id ?? null,
+          slotClientId,
+          date: dateVal,
+          status:
+            data.status === 'present' ||
+            data.status === 'absent' ||
+            data.status === 'no_class'
+              ? data.status
+              : 'present',
+          isExtra: Boolean(data.isExtra),
+          note: typeof data.note === 'string' ? data.note : '',
+          updatedAt: incomingUpdatedAt,
+          deletedAt: incomingDeletedAt,
+        });
+      }
+      dirty = true;
+      affectedSet.add(subjectClientId);
+    } else if (change.entity === 'holiday') {
+      const idx = store.holidays.findIndex((h) => h.clientId === change.clientId);
+      const local = idx >= 0 ? store.holidays[idx] : undefined;
+      if (
+        !shouldApplyIncomingOverLocal(change.op, incomingUpdatedAt, local, pending)
+      ) {
+        continue;
+      }
+      if (pending && incomingUpdatedAt > pending.updatedAt) {
+        store.syncOutbox = store.syncOutbox.filter((o) => o.opId !== pending.opId);
+        pendingByClientId.delete(change.clientId);
+      }
+
+      const dateVal = typeof data.date === 'string' ? data.date : local?.date ?? '';
+      if (incomingDeletedAt === null && dateVal) {
+        const dupIdx = store.holidays.findIndex(
+          (h) =>
+            h.deletedAt === null &&
+            h.clientId !== change.clientId &&
+            h.date === dateVal
+        );
+        if (dupIdx >= 0) {
+          if (store.holidays[dupIdx].updatedAt > incomingUpdatedAt) {
+            continue;
+          }
+          store.holidays[dupIdx] = {
+            ...store.holidays[dupIdx],
+            deletedAt: incomingUpdatedAt,
+            updatedAt: incomingUpdatedAt,
+          };
+        }
+      }
+
+      if (local) {
+        store.holidays[idx] = {
+          ...local,
+          date: dateVal,
+          reason: typeof data.reason === 'string' ? data.reason : local.reason,
+          updatedAt: incomingUpdatedAt,
+          deletedAt: incomingDeletedAt,
+        };
+      } else {
+        store.holidays.push({
+          id: store.nextIds.holidays++,
+          clientId: change.clientId,
+          date: dateVal,
+          reason: typeof data.reason === 'string' ? data.reason : '',
+          updatedAt: incomingUpdatedAt,
+          deletedAt: incomingDeletedAt,
+        });
+      }
+      dirty = true;
+      result.holidaysChanged = true;
+    }
+  }
+
+  if (dirty) {
+    writeStore(store);
+  }
+  result.affectedSubjectClientIds = Array.from(affectedSet);
+  return result;
+}
+
 export function clearAllData(): void {
   writeStore(emptyStore());
 }
