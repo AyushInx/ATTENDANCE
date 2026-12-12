@@ -17,7 +17,7 @@ import { calcPercentage } from '../utils/percentage';
 import { toDateString } from '../utils/date';
 import { syncScheduledNotifications } from '../utils/notifications';
 import { useSettingsStore } from './settingsStore';
-import { pushCloudData } from '../services/cloudSync';
+import { markLocalDirty, syncNow } from '../services/cloudSync';
 
 interface UndoAction {
   type: 'attendance';
@@ -128,9 +128,8 @@ function enrichSubject(sub: SubjectRow): SubjectWithStats {
 }
 
 function scheduleDeferredPush() {
-  setTimeout(() => {
-    pushCloudData().catch(() => {});
-  }, 0);
+  markLocalDirty().catch(() => {});
+  syncNow().catch(() => {});
 }
 
 function triggerNotificationResync() {
@@ -309,7 +308,7 @@ export const useSubjectsStore = create<SubjectsState>((set, get) => ({
   deleteRecord: (recordId) => {
     queries.deleteRecord(recordId);
     get().loadSubjects();
-    pushCloudData().catch(() => {});
+    scheduleDeferredPush();
   },
 
   undoLastAction: () => {
