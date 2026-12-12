@@ -2,7 +2,7 @@
  * Database query helpers.
  */
 
-import { eq, and, desc, asc, gte, lte } from 'drizzle-orm';
+import { eq, and, desc, asc, gte, lte, isNull } from 'drizzle-orm';
 import { getDb, getSqlite } from './index';
 import { subjects, classSlots, attendanceRecords, holidays } from './schema';
 import type {
@@ -180,25 +180,38 @@ export function upsertRecord(
   data: AttendanceRecordInsert
 ): AttendanceRecordRow {
   const db = getDb();
-  if (data.slotId) {
-    const existing = db
-      .select()
-      .from(attendanceRecords)
-      .where(
-        and(
-          eq(attendanceRecords.slotId, data.slotId),
-          eq(attendanceRecords.date, data.date)
+  const noteValue = data.note ?? '';
+  const existing = data.slotId
+    ? db
+        .select()
+        .from(attendanceRecords)
+        .where(
+          and(
+            eq(attendanceRecords.slotId, data.slotId),
+            eq(attendanceRecords.date, data.date)
+          )
         )
-      )
-      .get();
-    if (existing) {
-      return db
-        .update(attendanceRecords)
-        .set({ status: data.status, note: data.note ?? existing.note ?? '' })
-        .where(eq(attendanceRecords.id, existing.id))
-        .returning()
+        .get()
+    : db
+        .select()
+        .from(attendanceRecords)
+        .where(
+          and(
+            isNull(attendanceRecords.slotId),
+            eq(attendanceRecords.subjectId, data.subjectId),
+            eq(attendanceRecords.date, data.date),
+            eq(attendanceRecords.note, noteValue)
+          )
+        )
         .get();
-    }
+
+  if (existing) {
+    return db
+      .update(attendanceRecords)
+      .set({ status: data.status, note: data.note ?? existing.note ?? '' })
+      .where(eq(attendanceRecords.id, existing.id))
+      .returning()
+      .get();
   }
   return db.insert(attendanceRecords).values(data).returning().get();
 }

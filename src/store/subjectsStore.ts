@@ -332,6 +332,7 @@ export const useSubjectsStore = create<SubjectsState>((set, get) => ({
 
     set({ lastUndo: null });
     get().loadSubjects();
+    scheduleDeferredPush();
   },
 
   addExtraClass: (subjectId, date, startTime, endTime, status = 'present') => {
@@ -344,7 +345,7 @@ export const useSubjectsStore = create<SubjectsState>((set, get) => ({
       note: `Extra class ${startTime}-${endTime}`,
     });
 
-    set({
+    set((state) => ({
       lastUndo: {
         type: 'attendance',
         recordId: record.id,
@@ -355,19 +356,22 @@ export const useSubjectsStore = create<SubjectsState>((set, get) => ({
         wasExtra: true,
         note: record.note,
       },
-    });
-
-    get().loadSubjects();
+      subjects: mapUpdatedSubject(state.subjects, subjectId),
+      archivedSubjects: mapUpdatedSubject(state.archivedSubjects, subjectId),
+    }));
+    scheduleDeferredPush();
   },
 
   markHolidayRange: (start, end, reason) => {
     queries.markDateRangeAsHoliday(start, end, reason);
     get().loadHolidays();
+    scheduleDeferredPush();
   },
 
   deleteHoliday: (id) => {
     queries.deleteHoliday(id);
     get().loadHolidays();
+    scheduleDeferredPush();
   },
 
   getSubjectById: (id) => {

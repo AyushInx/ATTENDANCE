@@ -221,19 +221,27 @@ export function upsertRecord(
   data: AttendanceRecordInsert
 ): AttendanceRecordRow {
   const store = readStore();
-  if (data.slotId) {
-    const idx = store.attendanceRecords.findIndex(
-      (r) => r.slotId === data.slotId && r.date === data.date
-    );
-    if (idx !== -1) {
-      store.attendanceRecords[idx] = {
-        ...store.attendanceRecords[idx],
-        status: data.status,
-        note: data.note ?? store.attendanceRecords[idx].note ?? '',
-      };
-      writeStore(store);
-      return store.attendanceRecords[idx];
-    }
+  const noteValue = data.note ?? '';
+  const idx = data.slotId
+    ? store.attendanceRecords.findIndex(
+        (r) => r.slotId === data.slotId && r.date === data.date
+      )
+    : store.attendanceRecords.findIndex(
+        (r) =>
+          r.slotId === null &&
+          r.subjectId === data.subjectId &&
+          r.date === data.date &&
+          r.note === noteValue
+      );
+
+  if (idx !== -1) {
+    store.attendanceRecords[idx] = {
+      ...store.attendanceRecords[idx],
+      status: data.status,
+      note: data.note ?? store.attendanceRecords[idx].note ?? '',
+    };
+    writeStore(store);
+    return store.attendanceRecords[idx];
   }
 
   const row: AttendanceRecordRow = {
@@ -243,7 +251,7 @@ export function upsertRecord(
     date: data.date,
     status: data.status,
     isExtra: Boolean(data.isExtra),
-    note: data.note ?? '',
+    note: noteValue,
   };
   store.attendanceRecords.push(row);
   writeStore(store);
