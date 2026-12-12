@@ -67,6 +67,7 @@ interface AuthState {
   ) => Promise<boolean>;
   updateName: (name: string) => Promise<boolean>;
   refreshProfile: () => Promise<void>;
+  promptReauth: () => Promise<void>;
   logout: () => Promise<void>;
   clearError: () => void;
   setUser: (user: User) => void;
@@ -80,6 +81,39 @@ function formatAuthError(err: unknown, fallback: string): string {
     return err.message.toLowerCase();
   }
   return fallback;
+}
+
+function decodeBase64Url(input: string): string {
+  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
+  if (typeof globalThis.atob === 'function') {
+    return globalThis.atob(padded);
+  }
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+  let output = '';
+  for (let i = 0; i < padded.length; i += 4) {
+    const a = chars.indexOf(padded[i]);
+    const b = chars.indexOf(padded[i + 1]);
+    const c = chars.indexOf(padded[i + 2]);
+    const d = chars.indexOf(padded[i + 3]);
+    const triple = (a << 18) | (b << 12) | ((c & 63) << 6) | (d & 63);
+    output += String.fromCharCode((triple >> 16) & 255);
+    if (c !== 64) output += String.fromCharCode((triple >> 8) & 255);
+    if (d !== 64) output += String.fromCharCode(triple & 255);
+  }
+  return output;
+}
+
+export function isJwtExpired(token: string): boolean {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(decodeBase64Url(parts[1])) as { exp?: unknown };
+    if (typeof payload.exp !== 'number') return false;
+    return payload.exp * 1000 <= Date.now();
+  } catch {
+    return false;
+  }
 }
 
 async function safeParseJson(res: Response): Promise<Record<string, unknown>> {
@@ -104,6 +138,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
       if (tokenStr && userStr) {
         const user = JSON.parse(userStr) as User;
+        if (isJwtExpired(tokenStr)) {
+          useSyncStore.getState().setSyncState({ status: 'authExpired' });
+        }
         set({ user, token: tokenStr, isInitialized: true });
       } else {
         set({ isInitialized: true });
@@ -131,6 +168,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
       const rawUser = data.user as { id: string; name: string; email: string };
       const token = String(data.token ?? '');
+      const prevUserStr = await getStoredItem(USER_KEY);
+      const prevUser = prevUserStr ? (JSON.parse(prevUserStr) as User) : get().user;
+      if (prevUser && prevUser.id !== rawUser.id) {
+        clearAllData();
+        useSubjectsStore.getState().loadSubjects();
+        useSubjectsStore.getState().loadHolidays();
+        useSubjectsStore.setState({ lastUndo: null });
+        await clearSyncMetadata();
+      }
       const user: User = {
         id: rawUser.id,
         name: rawUser.name,
@@ -174,6 +220,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
       const rawUser = data.user as { id: string; name: string; email: string };
       const token = String(data.token ?? '');
+      const prevUserStr = await getStoredItem(USER_KEY);
+      const prevUser = prevUserStr ? (JSON.parse(prevUserStr) as User) : get().user;
+      if (prevUser && prevUser.id !== rawUser.id) {
+        clearAllData();
+        useSubjectsStore.getState().loadSubjects();
+        useSubjectsStore.getState().loadHolidays();
+        useSubjectsStore.setState({ lastUndo: null });
+        await clearSyncMetadata();
+      }
       const user: User = {
         id: rawUser.id,
         name: rawUser.name,
@@ -332,6 +387,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const res = await fetch(`${base}/api/auth/me`, {
         headers: { Authorization: `Bearer ${token}` },
       });
+      if (res.status === 401) {
+        useSyncStore.getState().setSyncState({ status: 'authExpired' });
+        return;
+      }
       if (!res.ok) return;
       const data = await safeParseJson(res);
       const rawUser = data.user as { id?: string; name?: string; email?: string } | undefined;
@@ -348,6 +407,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     } catch {
       // Offline — keep cached user
     }
+  },
+
+  promptReauth: async () => {
+    await deleteStoredItem(TOKEN_KEY);
+    set({ token: null });
   },
 
   logout: async () => {
