@@ -7,6 +7,31 @@ export const MAX_DELTA_OPS_PER_REQUEST = 200;
 export const DEFAULT_PULL_LIMIT = 500;
 export const MAX_PULL_LIMIT = 500;
 export const PROCESSED_OP_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+export const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+export function clampUpdatedAt(
+  incomingUpdatedAt: number,
+  serverNow = Date.now()
+): number {
+  return Math.min(incomingUpdatedAt, serverNow + MAX_FUTURE_CLOCK_SKEW_MS);
+}
+
+async function lockAndReadUserSeq(
+  tx: Prisma.TransactionClient,
+  userId: string
+): Promise<bigint> {
+  if (typeof tx.$executeRaw === 'function' && typeof tx.$queryRaw === 'function') {
+    await tx.$executeRaw`INSERT INTO "user_sync_state" ("user_id", "seq", "updated_at") VALUES (${userId}, 0, NOW()) ON CONFLICT ("user_id") DO NOTHING`;
+    const rows = await tx.$queryRaw<{ seq: bigint }[]>`SELECT "seq" FROM "user_sync_state" WHERE "user_id" = ${userId} FOR UPDATE`;
+    return rows[0]?.seq ?? 0n;
+  }
+  const syncState = await tx.userSyncState.upsert({
+    where: { userId },
+    create: { userId, seq: 0n },
+    update: {},
+  });
+  return syncState.seq;
+}
 
 export function isServerSyncV2Enabled(): boolean {
   return process.env.SYNC_V2_ENABLED !== 'false';
@@ -309,13 +334,10 @@ export async function processDeltaPush(
   const cursorBig = BigInt(input.cursor);
 
   return prismaClient.$transaction(async (tx) => {
-    const syncState = await tx.userSyncState.upsert({
-      where: { userId },
-      create: { userId, seq: 0n },
-      update: {},
-    });
+    const initialSeq = await lockAndReadUserSeq(tx, userId);
+    const serverNow = Date.now();
 
-    let seq = syncState.seq;
+    let seq = initialSeq;
     const ackedOpIds: string[] = [];
     const appliedKeys = new Set<string>();
 
@@ -348,20 +370,24 @@ export async function processDeltaPush(
       newProcessedRows.push({ userId, opId: op.opId });
       ackedOpIds.push(op.opId);
 
-      const updatedAtBig = BigInt(Math.trunc(op.updatedAt));
+      const effectiveUpdatedAt = clampUpdatedAt(op.updatedAt, serverNow);
+      const updatedAtBig = BigInt(Math.trunc(effectiveUpdatedAt));
       const deletedAtRaw =
         op.op === 'delete'
           ? typeof op.data.deletedAt === 'number'
             ? op.data.deletedAt
             : op.updatedAt
           : null;
-      const deletedAtBig = deletedAtRaw !== null ? BigInt(Math.trunc(deletedAtRaw)) : null;
+      const effectiveDeletedAt =
+        deletedAtRaw !== null ? clampUpdatedAt(deletedAtRaw, serverNow) : null;
+      const deletedAtBig =
+        effectiveDeletedAt !== null ? BigInt(Math.trunc(effectiveDeletedAt)) : null;
 
       if (op.entity === 'subject') {
         const existing = await tx.subject.findUnique({
           where: { userId_clientId: { userId, clientId: op.clientId } },
         });
-        if (!shouldIncomingWin(op.op, op.updatedAt, op.opId, existing)) {
+        if (!shouldIncomingWin(op.op, effectiveUpdatedAt, op.opId, existing)) {
           continue;
         }
         if (op.op === 'delete') {
@@ -437,7 +463,7 @@ export async function processDeltaPush(
         const existing = await tx.classSlot.findUnique({
           where: { userId_clientId: { userId, clientId: op.clientId } },
         });
-        if (!shouldIncomingWin(op.op, op.updatedAt, op.opId, existing)) {
+        if (!shouldIncomingWin(op.op, effectiveUpdatedAt, op.opId, existing)) {
           continue;
         }
         if (op.op === 'delete') {
@@ -499,7 +525,7 @@ export async function processDeltaPush(
         const existing = await tx.attendanceRecord.findUnique({
           where: { userId_clientId: { userId, clientId: op.clientId } },
         });
-        if (!shouldIncomingWin(op.op, op.updatedAt, op.opId, existing)) {
+        if (!shouldIncomingWin(op.op, effectiveUpdatedAt, op.opId, existing)) {
           continue;
         }
         if (op.op === 'delete') {
@@ -549,8 +575,8 @@ export async function processDeltaPush(
           if (conflicting) {
             const conflictingTs = Number(conflicting.updatedAt);
             const incomingBeatsConflicting =
-              op.updatedAt > conflictingTs ||
-              (op.updatedAt === conflictingTs && op.clientId > conflicting.clientId);
+              effectiveUpdatedAt > conflictingTs ||
+              (effectiveUpdatedAt === conflictingTs && op.clientId > conflicting.clientId);
             if (!incomingBeatsConflicting) {
               seq += 1n;
               await tx.attendanceRecord.upsert({
@@ -627,7 +653,7 @@ export async function processDeltaPush(
         const existing = await tx.holiday.findUnique({
           where: { userId_clientId: { userId, clientId: op.clientId } },
         });
-        if (!shouldIncomingWin(op.op, op.updatedAt, op.opId, existing)) {
+        if (!shouldIncomingWin(op.op, effectiveUpdatedAt, op.opId, existing)) {
           continue;
         }
         if (op.op === 'delete') {
@@ -668,8 +694,8 @@ export async function processDeltaPush(
         if (conflicting) {
           const conflictingTs = Number(conflicting.updatedAt);
           const incomingBeatsConflicting =
-            op.updatedAt > conflictingTs ||
-            (op.updatedAt === conflictingTs && op.clientId > conflicting.clientId);
+            effectiveUpdatedAt > conflictingTs ||
+            (effectiveUpdatedAt === conflictingTs && op.clientId > conflicting.clientId);
           if (!incomingBeatsConflicting) {
             seq += 1n;
             await tx.holiday.upsert({
@@ -735,7 +761,7 @@ export async function processDeltaPush(
       });
     }
 
-    if (seq !== syncState.seq) {
+    if (seq !== initialSeq) {
       await tx.userSyncState.update({
         where: { userId },
         data: { seq },
@@ -1016,18 +1042,14 @@ export async function upsertLegacyBlobToNormalized(
   const uuidFn = () => crypto.randomUUID();
 
   const txResult = await prismaClient.$transaction(async (tx) => {
-    const syncState = await tx.userSyncState.upsert({
-      where: { userId },
-      create: { userId, seq: 0n },
-      update: {},
-    });
+    const initialSeq = await lockAndReadUserSeq(tx, userId);
 
-    const currentVersion = Number(syncState.seq);
+    const currentVersion = Number(initialSeq);
     if (input.baseVersion !== undefined && currentVersion !== input.baseVersion) {
       return { conflict: true as const, currentVersion };
     }
 
-    let seq = syncState.seq;
+    let seq = initialSeq;
 
     const existingSubjects = await tx.subject.findMany({ where: { userId } });
     const existingSubjectsByClient = new Map(
@@ -1046,8 +1068,9 @@ export async function upsertLegacyBlobToNormalized(
         (s.clientId ? existingSubjectsByClient.get(s.clientId) : undefined) ??
         existingSubjectsByNatural.get(naturalKey);
 
-      const incomingUpdatedAt =
+      const rawIncoming =
         typeof s.updatedAt === 'number' && s.updatedAt > 0 ? s.updatedAt : now;
+      const incomingUpdatedAt = clampUpdatedAt(rawIncoming, now);
 
       if (matched) {
         legacySubIdToClient.set(s.id, matched.clientId);
@@ -1123,8 +1146,10 @@ export async function upsertLegacyBlobToNormalized(
         (sl.clientId ? existingSlotsByClient.get(sl.clientId) : undefined) ??
         existingSlotsByNatural.get(naturalKey);
 
-      const incomingUpdatedAt =
-        typeof sl.updatedAt === 'number' && sl.updatedAt > 0 ? sl.updatedAt : now;
+      const incomingUpdatedAt = clampUpdatedAt(
+        typeof sl.updatedAt === 'number' && sl.updatedAt > 0 ? sl.updatedAt : now,
+        now
+      );
 
       if (matched) {
         legacySlotIdToClient.set(sl.id, matched.clientId);
@@ -1201,8 +1226,10 @@ export async function upsertLegacyBlobToNormalized(
         (r.clientId ? existingRecordsByClient.get(r.clientId) : undefined) ??
         existingRecordsByNatural.get(naturalKey);
 
-      const incomingUpdatedAt =
-        typeof r.updatedAt === 'number' && r.updatedAt > 0 ? r.updatedAt : now;
+      const incomingUpdatedAt = clampUpdatedAt(
+        typeof r.updatedAt === 'number' && r.updatedAt > 0 ? r.updatedAt : now,
+        now
+      );
 
       if (matched) {
         if (incomingUpdatedAt >= Number(matched.updatedAt) && matched.deletedAt === null) {
@@ -1256,8 +1283,10 @@ export async function upsertLegacyBlobToNormalized(
         (h.clientId ? existingHolidaysByClient.get(h.clientId) : undefined) ??
         existingHolidaysByDate.get(h.date);
 
-      const incomingUpdatedAt =
-        typeof h.updatedAt === 'number' && h.updatedAt > 0 ? h.updatedAt : now;
+      const incomingUpdatedAt = clampUpdatedAt(
+        typeof h.updatedAt === 'number' && h.updatedAt > 0 ? h.updatedAt : now,
+        now
+      );
 
       if (matched) {
         if (incomingUpdatedAt >= Number(matched.updatedAt) && matched.deletedAt === null) {

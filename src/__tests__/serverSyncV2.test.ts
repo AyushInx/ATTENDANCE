@@ -1,8 +1,10 @@
 /// <reference types="jest" />
 import {
   buildLegacyBlobFromNormalized,
+  clampUpdatedAt,
   cleanupExpiredProcessedOps,
   isServerSyncV2Enabled,
+  MAX_FUTURE_CLOCK_SKEW_MS,
   processDeltaPull,
   processDeltaPush,
   upsertLegacyBlobToNormalized,
@@ -405,5 +407,40 @@ describe('server syncV2 and backfill', () => {
     process.env.SYNC_V2_ENABLED = 'false';
     expect(isServerSyncV2Enabled()).toBe(false);
     process.env.SYNC_V2_ENABLED = prev;
+  });
+
+  it('clamps future client updatedAt timestamps to serverNow + 5 minutes', async () => {
+    const { prisma, state } = createInMemoryServerPrisma();
+    const fixedServerNow = 1_750_000_000_000;
+    jest.spyOn(Date, 'now').mockReturnValue(fixedServerNow);
+
+    const farFuture = fixedServerNow + 365 * 24 * 60 * 60 * 1000;
+    expect(clampUpdatedAt(farFuture, fixedServerNow)).toBe(
+      fixedServerNow + MAX_FUTURE_CLOCK_SKEW_MS
+    );
+
+    await processDeltaPush(
+      'user-1',
+      {
+        cursor: 0,
+        ops: [
+          {
+            opId: 'op-future-sub',
+            entity: 'subject',
+            clientId: 'sub-skew',
+            op: 'upsert',
+            updatedAt: farFuture,
+            data: { name: 'Skewed', color: '#8BB8E0', colorTint: '#DDEEF7' },
+          },
+        ],
+      },
+      prisma
+    );
+
+    expect(state.subjects[0].updatedAt).toBe(
+      BigInt(fixedServerNow + MAX_FUTURE_CLOCK_SKEW_MS)
+    );
+
+    jest.restoreAllMocks();
   });
 });

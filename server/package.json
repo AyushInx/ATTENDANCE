@@ -9,7 +9,8 @@
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:push": "prisma db push",
-    "db:backfill": "node dist/scripts/backfillSyncV2.js"
+    "db:backfill": "node dist/scripts/backfillSyncV2.js",
+    "test:postgres": "node dist/scripts/testPostgresSync.js"
   },
   "dependencies": {
     "@prisma/client": "^6.0.0",
