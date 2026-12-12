@@ -1,5 +1,3 @@
-// Prisma schema for the auth server and user data sync
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -18,8 +16,14 @@ model User {
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 
-  otps     Otp[]
-  userData UserData?
+  otps              Otp[]
+  userData          UserData?
+  subjects          Subject[]
+  classSlots        ClassSlot[]
+  attendanceRecords AttendanceRecord[]
+  holidays          Holiday[]
+  syncState         UserSyncState?
+  processedOps      ProcessedOp[]
 
   @@map("users")
 }
@@ -47,4 +51,113 @@ model UserData {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("user_data")
+}
+
+model Subject {
+  id             String  @id @default(uuid())
+  userId         String  @map("user_id")
+  clientId       String  @map("client_id")
+  name           String
+  color          String
+  colorTint      String  @map("color_tint")
+  teacher        String  @default("")
+  room           String  @default("")
+  target         Float   @default(75)
+  type           String  @default("lecture")
+  initialPresent Int     @default(0) @map("initial_present")
+  initialAbsent  Int     @default(0) @map("initial_absent")
+  startDate      String? @map("start_date")
+  archived       Boolean @default(false)
+  createdAt      String  @default("") @map("created_at")
+  updatedAt      BigInt  @map("updated_at")
+  serverSeq      BigInt  @map("server_seq")
+  deletedAt      BigInt? @map("deleted_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, clientId])
+  @@index([userId, serverSeq])
+  @@map("subjects")
+}
+
+model ClassSlot {
+  id              String  @id @default(uuid())
+  userId          String  @map("user_id")
+  clientId        String  @map("client_id")
+  subjectClientId String  @map("subject_client_id")
+  weekday         Int
+  startTime       String  @map("start_time")
+  endTime         String  @map("end_time")
+  updatedAt       BigInt  @map("updated_at")
+  serverSeq       BigInt  @map("server_seq")
+  deletedAt       BigInt? @map("deleted_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, clientId])
+  @@index([userId, serverSeq])
+  @@index([userId, subjectClientId])
+  @@map("class_slots")
+}
+
+model AttendanceRecord {
+  id              String  @id @default(uuid())
+  userId          String  @map("user_id")
+  clientId        String  @map("client_id")
+  subjectClientId String  @map("subject_client_id")
+  slotClientId    String? @map("slot_client_id")
+  date            String
+  status          String
+  isExtra         Boolean @default(false) @map("is_extra")
+  note            String  @default("")
+  updatedAt       BigInt  @map("updated_at")
+  serverSeq       BigInt  @map("server_seq")
+  deletedAt       BigInt? @map("deleted_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, clientId])
+  @@index([userId, serverSeq])
+  @@index([userId, subjectClientId, slotClientId, date])
+  @@map("attendance_records")
+}
+
+model Holiday {
+  id        String  @id @default(uuid())
+  userId    String  @map("user_id")
+  clientId  String  @map("client_id")
+  date      String
+  reason    String  @default("")
+  updatedAt BigInt  @map("updated_at")
+  serverSeq BigInt  @map("server_seq")
+  deletedAt BigInt? @map("deleted_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, clientId])
+  @@index([userId, serverSeq])
+  @@index([userId, date])
+  @@map("holidays")
+}
+
+model UserSyncState {
+  userId    String   @id @map("user_id")
+  seq       BigInt   @default(0)
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_sync_state")
+}
+
+model ProcessedOp {
+  userId    String   @map("user_id")
+  opId      String   @map("op_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, opId])
+  @@index([createdAt])
+  @@map("processed_ops")
 }
