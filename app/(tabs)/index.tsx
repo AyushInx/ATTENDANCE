@@ -1,13 +1,14 @@
 import React, { useCallback, useMemo, useState } from 'react';
-import { RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, { Easing, FadeInDown } from 'react-native-reanimated';
 import { useRouter } from 'expo-router';
 import { Clock, MapPin, User } from 'lucide-react-native';
-import { colors, fontFamily, fontSize, radii, spacing } from '../../src/theme';
+import { colors, fontFamily, fontSize, radii, spacing, withAlpha } from '../../src/theme';
 import { useAuthStore } from '../../src/store/authStore';
 import { useSubjectsStore } from '../../src/store/subjectsStore';
 import { useCloudRefresh } from '../../src/hooks/useCloudRefresh';
+import { refreshCloudIfOnline, useSyncStore } from '../../src/services/cloudSync';
 import type {
   AttendanceRecord,
   AttendanceStatus,
@@ -254,6 +255,10 @@ export default function HomeScreen() {
   const router = useRouter();
 
   const user = useAuthStore((state) => state.user);
+  const promptReauth = useAuthStore((state) => state.promptReauth);
+  const syncStatus = useSyncStore((state) => state.status);
+  const isDirty = useSyncStore((state) => state.isDirty);
+  const pendingCount = useSyncStore((state) => state.pendingCount);
   const subjects = useSubjectsStore((state) => state.subjects);
   const holidays = useSubjectsStore((state) => state.holidays);
   const lastUndo = useSubjectsStore((state) => state.lastUndo);
@@ -379,6 +384,50 @@ export default function HomeScreen() {
                 ? 'a quiet day on your schedule'
                 : `${markedTodayCount} of ${todayClasses.length} marked today`}
             </Text>
+            <Pressable
+              onPress={() => {
+                if (syncStatus === 'authExpired') {
+                  promptReauth().catch(() => {});
+                } else {
+                  refreshCloudIfOnline({ force: true }).catch(() => {});
+                }
+              }}
+              accessibilityRole="button"
+              style={[
+                styles.syncBadge,
+                syncStatus === 'authExpired' && styles.syncBadgeWarn,
+                syncStatus === 'offline' && styles.syncBadgeMuted,
+              ]}
+            >
+              <View
+                style={[
+                  styles.syncDot,
+                  {
+                    backgroundColor:
+                      syncStatus === 'authExpired'
+                        ? colors.warning
+                        : syncStatus === 'offline'
+                          ? colors.noClass
+                          : syncStatus === 'syncing'
+                            ? colors.primaryDeep
+                            : colors.present,
+                  },
+                ]}
+              />
+              <Text style={styles.syncBadgeText}>
+                {syncStatus === 'authExpired'
+                  ? 'sign in'
+                  : syncStatus === 'syncing'
+                    ? 'syncing'
+                    : syncStatus === 'offline'
+                      ? pendingCount > 0
+                        ? `offline · ${pendingCount} pending`
+                        : 'offline'
+                      : isDirty && pendingCount > 0
+                        ? `${pendingCount} pending`
+                        : 'synced'}
+              </Text>
+            </Pressable>
           </View>
 
           <View style={styles.heroRingColumn}>
@@ -529,6 +578,35 @@ const styles = StyleSheet.create({
     color: colors.primaryDeep,
     marginTop: spacing[2],
     textAlign: 'left',
+  },
+  syncBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing[2],
+    marginTop: spacing[2],
+    paddingHorizontal: spacing[3],
+    paddingVertical: spacing[1],
+    borderRadius: radii.chip,
+    backgroundColor: colors.surfaceTint,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  syncBadgeWarn: {
+    backgroundColor: withAlpha(colors.warning, 0.25),
+    borderColor: colors.warning,
+  },
+  syncBadgeMuted: {
+    backgroundColor: withAlpha(colors.noClass, 0.2),
+  },
+  syncDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  syncBadgeText: {
+    fontFamily: fontFamily.bodySemiBold,
+    fontSize: fontSize.caption,
+    color: colors.textMuted,
   },
   heroRingColumn: {
     alignItems: 'center',
