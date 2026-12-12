@@ -383,3 +383,7 @@ export function restoreAllData(payload: DatabaseBackupPayload): void {
     holidays: payload.holidays,
   });
 }
+
+export function clearAllData(): void {
+  writeStore(emptyStore());
+}

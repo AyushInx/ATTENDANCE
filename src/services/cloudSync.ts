@@ -397,3 +397,18 @@ export function syncNow(options?: { immediate?: boolean }): Promise<SyncResult> 
     }, DEBOUNCE_MS);
   });
 }
+
+export async function syncOnSessionStart(): Promise<SyncResult> {
+  const { isDirty } = useSyncStore.getState().isInitialized
+    ? useSyncStore.getState()
+    : await initializeSyncState();
+
+  if (isDirty) {
+    const pushRes = await syncNow({ immediate: true });
+    if (!pushRes.ok) {
+      return pushRes;
+    }
+  }
+
+  return pullCloudData({ skipIfMutatedAfter: mutationEpoch });
+}
