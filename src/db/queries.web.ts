@@ -1314,7 +1314,10 @@ export function applyIncomingChanges(
       }
 
       const dateVal = typeof data.date === 'string' ? data.date : local?.date ?? '';
-      if (incomingDeletedAt === null && slotClientId !== null) {
+      let resolvedUpdatedAt = incomingUpdatedAt;
+      let resolvedDeletedAt = incomingDeletedAt;
+
+      if (resolvedDeletedAt === null && slotClientId !== null) {
         const dupIdx = store.attendanceRecords.findIndex(
           (r) =>
             r.deletedAt === null &&
@@ -1324,14 +1327,25 @@ export function applyIncomingChanges(
             r.date === dateVal
         );
         if (dupIdx >= 0) {
-          if (store.attendanceRecords[dupIdx].updatedAt > incomingUpdatedAt) {
-            continue;
+          const dup = store.attendanceRecords[dupIdx];
+          const incomingBeatsDup =
+            incomingUpdatedAt > dup.updatedAt ||
+            (incomingUpdatedAt === dup.updatedAt && change.clientId > dup.clientId);
+          if (!incomingBeatsDup) {
+            resolvedUpdatedAt = dup.updatedAt;
+            resolvedDeletedAt = dup.updatedAt;
+          } else {
+            store.attendanceRecords[dupIdx] = {
+              ...dup,
+              deletedAt: incomingUpdatedAt,
+              updatedAt: incomingUpdatedAt,
+            };
+            const dupPending = pendingByClientId.get(dup.clientId);
+            if (dupPending && dupPending.updatedAt <= incomingUpdatedAt) {
+              store.syncOutbox = store.syncOutbox.filter((o) => o.opId !== dupPending.opId);
+              pendingByClientId.delete(dup.clientId);
+            }
           }
-          store.attendanceRecords[dupIdx] = {
-            ...store.attendanceRecords[dupIdx],
-            deletedAt: incomingUpdatedAt,
-            updatedAt: incomingUpdatedAt,
-          };
         }
       }
 
@@ -1352,8 +1366,8 @@ export function applyIncomingChanges(
           isExtra:
             typeof data.isExtra === 'boolean' ? data.isExtra : local.isExtra,
           note: typeof data.note === 'string' ? data.note : local.note,
-          updatedAt: incomingUpdatedAt,
-          deletedAt: incomingDeletedAt,
+          updatedAt: resolvedUpdatedAt,
+          deletedAt: resolvedDeletedAt,
         };
       } else {
         store.attendanceRecords.push({
@@ -1372,8 +1386,8 @@ export function applyIncomingChanges(
               : 'present',
           isExtra: Boolean(data.isExtra),
           note: typeof data.note === 'string' ? data.note : '',
-          updatedAt: incomingUpdatedAt,
-          deletedAt: incomingDeletedAt,
+          updatedAt: resolvedUpdatedAt,
+          deletedAt: resolvedDeletedAt,
         });
       }
       dirty = true;
@@ -1392,7 +1406,10 @@ export function applyIncomingChanges(
       }
 
       const dateVal = typeof data.date === 'string' ? data.date : local?.date ?? '';
-      if (incomingDeletedAt === null && dateVal) {
+      let resolvedUpdatedAt = incomingUpdatedAt;
+      let resolvedDeletedAt = incomingDeletedAt;
+
+      if (resolvedDeletedAt === null && dateVal) {
         const dupIdx = store.holidays.findIndex(
           (h) =>
             h.deletedAt === null &&
@@ -1400,14 +1417,25 @@ export function applyIncomingChanges(
             h.date === dateVal
         );
         if (dupIdx >= 0) {
-          if (store.holidays[dupIdx].updatedAt > incomingUpdatedAt) {
-            continue;
+          const dup = store.holidays[dupIdx];
+          const incomingBeatsDup =
+            incomingUpdatedAt > dup.updatedAt ||
+            (incomingUpdatedAt === dup.updatedAt && change.clientId > dup.clientId);
+          if (!incomingBeatsDup) {
+            resolvedUpdatedAt = dup.updatedAt;
+            resolvedDeletedAt = dup.updatedAt;
+          } else {
+            store.holidays[dupIdx] = {
+              ...dup,
+              deletedAt: incomingUpdatedAt,
+              updatedAt: incomingUpdatedAt,
+            };
+            const dupPending = pendingByClientId.get(dup.clientId);
+            if (dupPending && dupPending.updatedAt <= incomingUpdatedAt) {
+              store.syncOutbox = store.syncOutbox.filter((o) => o.opId !== dupPending.opId);
+              pendingByClientId.delete(dup.clientId);
+            }
           }
-          store.holidays[dupIdx] = {
-            ...store.holidays[dupIdx],
-            deletedAt: incomingUpdatedAt,
-            updatedAt: incomingUpdatedAt,
-          };
         }
       }
 
@@ -1416,8 +1444,8 @@ export function applyIncomingChanges(
           ...local,
           date: dateVal,
           reason: typeof data.reason === 'string' ? data.reason : local.reason,
-          updatedAt: incomingUpdatedAt,
-          deletedAt: incomingDeletedAt,
+          updatedAt: resolvedUpdatedAt,
+          deletedAt: resolvedDeletedAt,
         };
       } else {
         store.holidays.push({
@@ -1425,8 +1453,8 @@ export function applyIncomingChanges(
           clientId: change.clientId,
           date: dateVal,
           reason: typeof data.reason === 'string' ? data.reason : '',
-          updatedAt: incomingUpdatedAt,
-          deletedAt: incomingDeletedAt,
+          updatedAt: resolvedUpdatedAt,
+          deletedAt: resolvedDeletedAt,
         });
       }
       dirty = true;

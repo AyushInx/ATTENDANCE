@@ -1440,7 +1440,10 @@ export function applyIncomingChanges(
         }
 
         const dateVal = typeof data.date === 'string' ? data.date : local?.date ?? '';
-        if (incomingDeletedAt === null && slotClientId !== null) {
+        let resolvedUpdatedAt = incomingUpdatedAt;
+        let resolvedDeletedAt = incomingDeletedAt;
+
+        if (resolvedDeletedAt === null && slotClientId !== null) {
           const dup = db
             .select()
             .from(attendanceRecords)
@@ -1454,13 +1457,23 @@ export function applyIncomingChanges(
             )
             .get();
           if (dup && dup.clientId !== change.clientId) {
-            if (dup.updatedAt > incomingUpdatedAt) {
-              continue;
+            const incomingBeatsDup =
+              incomingUpdatedAt > dup.updatedAt ||
+              (incomingUpdatedAt === dup.updatedAt && change.clientId > dup.clientId);
+            if (!incomingBeatsDup) {
+              resolvedUpdatedAt = dup.updatedAt;
+              resolvedDeletedAt = dup.updatedAt;
+            } else {
+              db.update(attendanceRecords)
+                .set({ deletedAt: incomingUpdatedAt, updatedAt: incomingUpdatedAt })
+                .where(eq(attendanceRecords.id, dup.id))
+                .run();
+              const dupPending = pendingByClientId.get(dup.clientId);
+              if (dupPending && dupPending.updatedAt <= incomingUpdatedAt) {
+                db.delete(syncOutbox).where(eq(syncOutbox.opId, dupPending.opId)).run();
+                pendingByClientId.delete(dup.clientId);
+              }
             }
-            db.update(attendanceRecords)
-              .set({ deletedAt: incomingUpdatedAt, updatedAt: incomingUpdatedAt })
-              .where(eq(attendanceRecords.id, dup.id))
-              .run();
           }
         }
 
@@ -1481,8 +1494,8 @@ export function applyIncomingChanges(
               isExtra:
                 typeof data.isExtra === 'boolean' ? data.isExtra : local.isExtra,
               note: typeof data.note === 'string' ? data.note : local.note,
-              updatedAt: incomingUpdatedAt,
-              deletedAt: incomingDeletedAt,
+              updatedAt: resolvedUpdatedAt,
+              deletedAt: resolvedDeletedAt,
             })
             .where(eq(attendanceRecords.id, local.id))
             .run();
@@ -1503,8 +1516,8 @@ export function applyIncomingChanges(
                   : 'present',
               isExtra: Boolean(data.isExtra),
               note: typeof data.note === 'string' ? data.note : '',
-              updatedAt: incomingUpdatedAt,
-              deletedAt: incomingDeletedAt,
+              updatedAt: resolvedUpdatedAt,
+              deletedAt: resolvedDeletedAt,
             })
             .run();
         }
@@ -1531,20 +1544,33 @@ export function applyIncomingChanges(
         }
 
         const dateVal = typeof data.date === 'string' ? data.date : local?.date ?? '';
-        if (incomingDeletedAt === null && dateVal) {
+        let resolvedUpdatedAt = incomingUpdatedAt;
+        let resolvedDeletedAt = incomingDeletedAt;
+
+        if (resolvedDeletedAt === null && dateVal) {
           const dup = db
             .select()
             .from(holidays)
             .where(and(eq(holidays.date, dateVal), isNull(holidays.deletedAt)))
             .get();
           if (dup && dup.clientId !== change.clientId) {
-            if (dup.updatedAt > incomingUpdatedAt) {
-              continue;
+            const incomingBeatsDup =
+              incomingUpdatedAt > dup.updatedAt ||
+              (incomingUpdatedAt === dup.updatedAt && change.clientId > dup.clientId);
+            if (!incomingBeatsDup) {
+              resolvedUpdatedAt = dup.updatedAt;
+              resolvedDeletedAt = dup.updatedAt;
+            } else {
+              db.update(holidays)
+                .set({ deletedAt: incomingUpdatedAt, updatedAt: incomingUpdatedAt })
+                .where(eq(holidays.id, dup.id))
+                .run();
+              const dupPending = pendingByClientId.get(dup.clientId);
+              if (dupPending && dupPending.updatedAt <= incomingUpdatedAt) {
+                db.delete(syncOutbox).where(eq(syncOutbox.opId, dupPending.opId)).run();
+                pendingByClientId.delete(dup.clientId);
+              }
             }
-            db.update(holidays)
-              .set({ deletedAt: incomingUpdatedAt, updatedAt: incomingUpdatedAt })
-              .where(eq(holidays.id, dup.id))
-              .run();
           }
         }
 
@@ -1553,8 +1579,8 @@ export function applyIncomingChanges(
             .set({
               date: dateVal,
               reason: typeof data.reason === 'string' ? data.reason : local.reason,
-              updatedAt: incomingUpdatedAt,
-              deletedAt: incomingDeletedAt,
+              updatedAt: resolvedUpdatedAt,
+              deletedAt: resolvedDeletedAt,
             })
             .where(eq(holidays.id, local.id))
             .run();
@@ -1564,8 +1590,8 @@ export function applyIncomingChanges(
               clientId: change.clientId,
               date: dateVal,
               reason: typeof data.reason === 'string' ? data.reason : '',
-              updatedAt: incomingUpdatedAt,
-              deletedAt: incomingDeletedAt,
+              updatedAt: resolvedUpdatedAt,
+              deletedAt: resolvedDeletedAt,
             })
             .run();
         }
