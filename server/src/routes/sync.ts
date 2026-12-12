@@ -4,11 +4,15 @@ import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { prisma } from '../prisma';
 import {
+  buildLegacyBlobFromNormalized,
   cleanupExpiredProcessedOps,
   deltaPushBodySchema,
+  isServerSyncV2Enabled,
   processDeltaPull,
   processDeltaPush,
   pullQuerySchema,
+  upsertLegacyBlobToNormalized,
+  type LegacyBlobPayload,
 } from '../services/syncV2';
 
 const router = Router();
@@ -20,6 +24,7 @@ const syncPayloadSchema = z.object({
   subjects: z.array(
     z.object({
       id: z.number().int(),
+      clientId: z.string().optional(),
       name: z.string(),
       color: z.string(),
       colorTint: z.string(),
@@ -32,33 +37,43 @@ const syncPayloadSchema = z.object({
       startDate: z.string().nullable(),
       archived: z.boolean(),
       createdAt: z.string(),
+      updatedAt: z.number().finite().nonnegative().optional(),
     })
   ),
   classSlots: z.array(
     z.object({
       id: z.number().int(),
+      clientId: z.string().optional(),
       subjectId: z.number().int(),
+      subjectClientId: z.string().optional(),
       weekday: z.number().int().min(0).max(6),
       startTime: z.string(),
       endTime: z.string(),
+      updatedAt: z.number().finite().nonnegative().optional(),
     })
   ),
   attendanceRecords: z.array(
     z.object({
       id: z.number().int(),
+      clientId: z.string().optional(),
       slotId: z.number().int().nullable(),
+      slotClientId: z.string().nullable().optional(),
       subjectId: z.number().int(),
+      subjectClientId: z.string().optional(),
       date: z.string(),
       status: z.enum(['present', 'absent', 'no_class']),
       isExtra: z.boolean(),
       note: z.string(),
+      updatedAt: z.number().finite().nonnegative().optional(),
     })
   ),
   holidays: z.array(
     z.object({
       id: z.number().int(),
+      clientId: z.string().optional(),
       date: z.string(),
       reason: z.string(),
+      updatedAt: z.number().finite().nonnegative().optional(),
     })
   ),
 });
@@ -90,6 +105,12 @@ function authMiddleware(req: AuthRequest, res: Response, next: () => void) {
 
 router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
   try {
+    if (isServerSyncV2Enabled()) {
+      const result = await buildLegacyBlobFromNormalized(req.userId!);
+      res.json(result);
+      return;
+    }
+
     const record = await prisma.userData.findUnique({
       where: { userId: req.userId! },
     });
@@ -108,7 +129,33 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
   try {
     const parsed = syncBodySchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ message: parsed.error.errors[0]?.message ?? 'invalid payload format' });
+      res.status(400).json({
+        message: parsed.error.errors[0]?.message ?? 'invalid payload format',
+      });
+      return;
+    }
+
+    if (isServerSyncV2Enabled()) {
+      const normalizedResult = await upsertLegacyBlobToNormalized(req.userId!, {
+        payload: parsed.data.payload as LegacyBlobPayload,
+        baseVersion: parsed.data.baseVersion,
+      });
+
+      if (normalizedResult.conflict) {
+        res.status(409).json({
+          message: 'version conflict',
+          version: normalizedResult.version,
+          payload: normalizedResult.payload,
+          updatedAt: normalizedResult.updatedAt,
+        });
+        return;
+      }
+
+      res.json({
+        message: 'data synced successfully',
+        version: normalizedResult.version,
+        updatedAt: normalizedResult.updatedAt,
+      });
       return;
     }
 
@@ -188,6 +235,14 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 });
 
 router.post('/delta', authMiddleware, async (req: AuthRequest, res: Response) => {
+  if (!isServerSyncV2Enabled()) {
+    res.status(503).json({
+      message: 'delta sync disabled',
+      syncV2Disabled: true,
+    });
+    return;
+  }
+
   try {
     const parsed = deltaPushBodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -213,6 +268,14 @@ router.post('/delta', authMiddleware, async (req: AuthRequest, res: Response) =>
 });
 
 router.get('/pull', authMiddleware, async (req: AuthRequest, res: Response) => {
+  if (!isServerSyncV2Enabled()) {
+    res.status(503).json({
+      message: 'delta sync disabled',
+      syncV2Disabled: true,
+    });
+    return;
+  }
+
   try {
     const parsed = pullQuerySchema.safeParse(req.query);
     if (!parsed.success) {

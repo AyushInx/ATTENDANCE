@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma as defaultPrisma } from '../prisma';
@@ -6,6 +7,10 @@ export const MAX_DELTA_OPS_PER_REQUEST = 200;
 export const DEFAULT_PULL_LIMIT = 500;
 export const MAX_PULL_LIMIT = 500;
 export const PROCESSED_OP_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+
+export function isServerSyncV2Enabled(): boolean {
+  return process.env.SYNC_V2_ENABLED !== 'false';
+}
 
 export const subjectDataSchema = z.object({
   clientId: z.string().min(1).max(128).optional(),
@@ -796,4 +801,531 @@ export async function cleanupExpiredProcessedOps(
     where: { createdAt: { lt: cutoff } },
   });
   return res.count;
+}
+
+export interface LegacyBlobPayload {
+  version: number;
+  exportedAt: string;
+  subjects: {
+    id: number;
+    clientId?: string;
+    name: string;
+    color: string;
+    colorTint: string;
+    teacher: string;
+    room: string;
+    target: number;
+    type: 'lecture' | 'lab' | 'tutorial';
+    initialPresent: number;
+    initialAbsent: number;
+    startDate: string | null;
+    archived: boolean;
+    createdAt: string;
+    updatedAt?: number;
+    deletedAt?: null;
+  }[];
+  classSlots: {
+    id: number;
+    clientId?: string;
+    subjectId: number;
+    subjectClientId?: string;
+    weekday: number;
+    startTime: string;
+    endTime: string;
+    updatedAt?: number;
+    deletedAt?: null;
+  }[];
+  attendanceRecords: {
+    id: number;
+    clientId?: string;
+    slotId: number | null;
+    slotClientId?: string | null;
+    subjectId: number;
+    subjectClientId?: string;
+    date: string;
+    status: 'present' | 'absent' | 'no_class';
+    isExtra: boolean;
+    note: string;
+    updatedAt?: number;
+    deletedAt?: null;
+  }[];
+  holidays: {
+    id: number;
+    clientId?: string;
+    date: string;
+    reason: string;
+    updatedAt?: number;
+    deletedAt?: null;
+  }[];
+}
+
+export async function buildLegacyBlobFromNormalized(
+  userId: string,
+  prismaClient = defaultPrisma
+): Promise<{ payload: LegacyBlobPayload | null; version: number; updatedAt: Date | null }> {
+  const [syncState, subjectRows, slotRows, recordRows, holidayRows, legacyUserData] =
+    await Promise.all([
+      prismaClient.userSyncState.findUnique({ where: { userId } }),
+      prismaClient.subject.findMany({
+        where: { userId, deletedAt: null },
+        orderBy: { name: 'asc' },
+      }),
+      prismaClient.classSlot.findMany({
+        where: { userId, deletedAt: null },
+        orderBy: [{ weekday: 'asc' }, { startTime: 'asc' }],
+      }),
+      prismaClient.attendanceRecord.findMany({
+        where: { userId, deletedAt: null },
+        orderBy: { date: 'asc' },
+      }),
+      prismaClient.holiday.findMany({
+        where: { userId, deletedAt: null },
+        orderBy: { date: 'desc' },
+      }),
+      prismaClient.userData.findUnique({ where: { userId } }),
+    ]);
+
+  const hasNormalizedState =
+    syncState !== null ||
+    subjectRows.length > 0 ||
+    slotRows.length > 0 ||
+    recordRows.length > 0 ||
+    holidayRows.length > 0;
+
+  if (!hasNormalizedState) {
+    return {
+      payload: (legacyUserData?.payload as unknown as LegacyBlobPayload) ?? null,
+      version: legacyUserData?.version ?? 0,
+      updatedAt: legacyUserData?.updatedAt ?? null,
+    };
+  }
+
+  const subjectClientToInt = new Map<string, number>();
+  const subjects: LegacyBlobPayload['subjects'] = subjectRows.map((s, idx) => {
+    const id = idx + 1;
+    subjectClientToInt.set(s.clientId, id);
+    return {
+      id,
+      clientId: s.clientId,
+      name: s.name,
+      color: s.color,
+      colorTint: s.colorTint,
+      teacher: s.teacher,
+      room: s.room,
+      target: s.target,
+      type:
+        s.type === 'lecture' || s.type === 'lab' || s.type === 'tutorial'
+          ? s.type
+          : 'lecture',
+      initialPresent: s.initialPresent,
+      initialAbsent: s.initialAbsent,
+      startDate: s.startDate,
+      archived: s.archived,
+      createdAt: s.createdAt,
+      updatedAt: Number(s.updatedAt),
+      deletedAt: null,
+    };
+  });
+
+  const slotClientToInt = new Map<string, number>();
+  const classSlots: LegacyBlobPayload['classSlots'] = [];
+  for (const sl of slotRows) {
+    const subjectId = subjectClientToInt.get(sl.subjectClientId);
+    if (subjectId === undefined) continue;
+    const id = classSlots.length + 1;
+    slotClientToInt.set(sl.clientId, id);
+    classSlots.push({
+      id,
+      clientId: sl.clientId,
+      subjectId,
+      subjectClientId: sl.subjectClientId,
+      weekday: sl.weekday,
+      startTime: sl.startTime,
+      endTime: sl.endTime,
+      updatedAt: Number(sl.updatedAt),
+      deletedAt: null,
+    });
+  }
+
+  const attendanceRecords: LegacyBlobPayload['attendanceRecords'] = [];
+  for (const r of recordRows) {
+    const subjectId = subjectClientToInt.get(r.subjectClientId);
+    if (subjectId === undefined) continue;
+    const slotId =
+      r.slotClientId !== null ? (slotClientToInt.get(r.slotClientId) ?? null) : null;
+    attendanceRecords.push({
+      id: attendanceRecords.length + 1,
+      clientId: r.clientId,
+      slotId,
+      slotClientId: r.slotClientId,
+      subjectId,
+      subjectClientId: r.subjectClientId,
+      date: r.date,
+      status:
+        r.status === 'present' || r.status === 'absent' || r.status === 'no_class'
+          ? r.status
+          : 'present',
+      isExtra: r.isExtra,
+      note: r.note,
+      updatedAt: Number(r.updatedAt),
+      deletedAt: null,
+    });
+  }
+
+  const holidays: LegacyBlobPayload['holidays'] = holidayRows.map((h, idx) => ({
+    id: idx + 1,
+    clientId: h.clientId,
+    date: h.date,
+    reason: h.reason,
+    updatedAt: Number(h.updatedAt),
+    deletedAt: null,
+  }));
+
+  const version = Number(syncState?.seq ?? BigInt(legacyUserData?.version ?? 1));
+  return {
+    payload: {
+      version: 2,
+      exportedAt: (syncState?.updatedAt ?? new Date()).toISOString(),
+      subjects,
+      classSlots,
+      attendanceRecords,
+      holidays,
+    },
+    version,
+    updatedAt: syncState?.updatedAt ?? legacyUserData?.updatedAt ?? new Date(),
+  };
+}
+
+export async function upsertLegacyBlobToNormalized(
+  userId: string,
+  input: {
+    payload: LegacyBlobPayload;
+    baseVersion?: number;
+  },
+  prismaClient = defaultPrisma
+): Promise<
+  | {
+      conflict: true;
+      version: number;
+      payload: LegacyBlobPayload | null;
+      updatedAt: Date | null;
+    }
+  | { conflict: false; version: number; updatedAt: Date }
+> {
+  const now = Date.now();
+  const uuidFn = () => crypto.randomUUID();
+
+  const txResult = await prismaClient.$transaction(async (tx) => {
+    const syncState = await tx.userSyncState.upsert({
+      where: { userId },
+      create: { userId, seq: 0n },
+      update: {},
+    });
+
+    const currentVersion = Number(syncState.seq);
+    if (input.baseVersion !== undefined && currentVersion !== input.baseVersion) {
+      return { conflict: true as const, currentVersion };
+    }
+
+    let seq = syncState.seq;
+
+    const existingSubjects = await tx.subject.findMany({ where: { userId } });
+    const existingSubjectsByClient = new Map(
+      existingSubjects.map((s) => [s.clientId, s])
+    );
+    const existingSubjectsByNatural = new Map(
+      existingSubjects
+        .filter((s) => s.deletedAt === null)
+        .map((s) => [`${s.name.trim().toLowerCase()}|${s.type}`, s])
+    );
+
+    const legacySubIdToClient = new Map<number, string>();
+    for (const s of input.payload.subjects) {
+      const naturalKey = `${s.name.trim().toLowerCase()}|${s.type}`;
+      const matched =
+        (s.clientId ? existingSubjectsByClient.get(s.clientId) : undefined) ??
+        existingSubjectsByNatural.get(naturalKey);
+
+      const incomingUpdatedAt =
+        typeof s.updatedAt === 'number' && s.updatedAt > 0 ? s.updatedAt : now;
+
+      if (matched) {
+        legacySubIdToClient.set(s.id, matched.clientId);
+        if (incomingUpdatedAt >= Number(matched.updatedAt) && matched.deletedAt === null) {
+          seq += 1n;
+          await tx.subject.update({
+            where: { id: matched.id },
+            data: {
+              name: s.name,
+              color: s.color,
+              colorTint: s.colorTint,
+              teacher: s.teacher,
+              room: s.room,
+              target: s.target,
+              type: s.type,
+              initialPresent: s.initialPresent,
+              initialAbsent: s.initialAbsent,
+              startDate: s.startDate,
+              archived: s.archived,
+              createdAt: s.createdAt,
+              updatedAt: BigInt(incomingUpdatedAt),
+              serverSeq: seq,
+            },
+          });
+        }
+      } else {
+        const clientId =
+          typeof s.clientId === 'string' && s.clientId.length > 0 ? s.clientId : uuidFn();
+        legacySubIdToClient.set(s.id, clientId);
+        seq += 1n;
+        const created = await tx.subject.create({
+          data: {
+            userId,
+            clientId,
+            name: s.name,
+            color: s.color,
+            colorTint: s.colorTint,
+            teacher: s.teacher,
+            room: s.room,
+            target: s.target,
+            type: s.type,
+            initialPresent: s.initialPresent,
+            initialAbsent: s.initialAbsent,
+            startDate: s.startDate,
+            archived: s.archived,
+            createdAt: s.createdAt,
+            updatedAt: BigInt(incomingUpdatedAt),
+            serverSeq: seq,
+            deletedAt: null,
+          },
+        });
+        existingSubjectsByClient.set(created.clientId, created);
+        existingSubjectsByNatural.set(naturalKey, created);
+      }
+    }
+
+    const existingSlots = await tx.classSlot.findMany({ where: { userId } });
+    const existingSlotsByClient = new Map(existingSlots.map((sl) => [sl.clientId, sl]));
+    const existingSlotsByNatural = new Map(
+      existingSlots
+        .filter((sl) => sl.deletedAt === null)
+        .map((sl) => [`${sl.subjectClientId}|${sl.weekday}|${sl.startTime}|${sl.endTime}`, sl])
+    );
+
+    const legacySlotIdToClient = new Map<number, string>();
+    for (const sl of input.payload.classSlots) {
+      const subjectClientId =
+        sl.subjectClientId ?? legacySubIdToClient.get(sl.subjectId);
+      if (!subjectClientId) continue;
+
+      const naturalKey = `${subjectClientId}|${sl.weekday}|${sl.startTime}|${sl.endTime}`;
+      const matched =
+        (sl.clientId ? existingSlotsByClient.get(sl.clientId) : undefined) ??
+        existingSlotsByNatural.get(naturalKey);
+
+      const incomingUpdatedAt =
+        typeof sl.updatedAt === 'number' && sl.updatedAt > 0 ? sl.updatedAt : now;
+
+      if (matched) {
+        legacySlotIdToClient.set(sl.id, matched.clientId);
+        if (incomingUpdatedAt >= Number(matched.updatedAt) && matched.deletedAt === null) {
+          seq += 1n;
+          await tx.classSlot.update({
+            where: { id: matched.id },
+            data: {
+              subjectClientId,
+              weekday: sl.weekday,
+              startTime: sl.startTime,
+              endTime: sl.endTime,
+              updatedAt: BigInt(incomingUpdatedAt),
+              serverSeq: seq,
+            },
+          });
+        }
+      } else {
+        const clientId =
+          typeof sl.clientId === 'string' && sl.clientId.length > 0 ? sl.clientId : uuidFn();
+        legacySlotIdToClient.set(sl.id, clientId);
+        seq += 1n;
+        const created = await tx.classSlot.create({
+          data: {
+            userId,
+            clientId,
+            subjectClientId,
+            weekday: sl.weekday,
+            startTime: sl.startTime,
+            endTime: sl.endTime,
+            updatedAt: BigInt(incomingUpdatedAt),
+            serverSeq: seq,
+            deletedAt: null,
+          },
+        });
+        existingSlotsByClient.set(created.clientId, created);
+        existingSlotsByNatural.set(naturalKey, created);
+      }
+    }
+
+    const existingRecords = await tx.attendanceRecord.findMany({ where: { userId } });
+    const existingRecordsByClient = new Map(
+      existingRecords.map((r) => [r.clientId, r])
+    );
+    const existingRecordsByNatural = new Map(
+      existingRecords
+        .filter((r) => r.deletedAt === null)
+        .map((r) => [
+          r.slotClientId !== null
+            ? `slot|${r.subjectClientId}|${r.slotClientId}|${r.date}`
+            : `extra|${r.subjectClientId}|${r.date}|${r.note}`,
+          r,
+        ])
+    );
+
+    for (const r of input.payload.attendanceRecords) {
+      const subjectClientId =
+        r.subjectClientId ?? legacySubIdToClient.get(r.subjectId);
+      if (!subjectClientId) continue;
+
+      const slotClientId =
+        r.slotClientId !== undefined
+          ? r.slotClientId
+          : r.slotId !== null
+            ? (legacySlotIdToClient.get(r.slotId) ?? null)
+            : null;
+
+      const naturalKey =
+        slotClientId !== null
+          ? `slot|${subjectClientId}|${slotClientId}|${r.date}`
+          : `extra|${subjectClientId}|${r.date}|${r.note}`;
+
+      const matched =
+        (r.clientId ? existingRecordsByClient.get(r.clientId) : undefined) ??
+        existingRecordsByNatural.get(naturalKey);
+
+      const incomingUpdatedAt =
+        typeof r.updatedAt === 'number' && r.updatedAt > 0 ? r.updatedAt : now;
+
+      if (matched) {
+        if (incomingUpdatedAt >= Number(matched.updatedAt) && matched.deletedAt === null) {
+          seq += 1n;
+          await tx.attendanceRecord.update({
+            where: { id: matched.id },
+            data: {
+              subjectClientId,
+              slotClientId,
+              date: r.date,
+              status: r.status,
+              isExtra: r.isExtra,
+              note: r.note,
+              updatedAt: BigInt(incomingUpdatedAt),
+              serverSeq: seq,
+            },
+          });
+        }
+      } else {
+        const clientId =
+          typeof r.clientId === 'string' && r.clientId.length > 0 ? r.clientId : uuidFn();
+        seq += 1n;
+        const created = await tx.attendanceRecord.create({
+          data: {
+            userId,
+            clientId,
+            subjectClientId,
+            slotClientId,
+            date: r.date,
+            status: r.status,
+            isExtra: r.isExtra,
+            note: r.note,
+            updatedAt: BigInt(incomingUpdatedAt),
+            serverSeq: seq,
+            deletedAt: null,
+          },
+        });
+        existingRecordsByClient.set(created.clientId, created);
+        existingRecordsByNatural.set(naturalKey, created);
+      }
+    }
+
+    const existingHolidays = await tx.holiday.findMany({ where: { userId } });
+    const existingHolidaysByClient = new Map(existingHolidays.map((h) => [h.clientId, h]));
+    const existingHolidaysByDate = new Map(
+      existingHolidays.filter((h) => h.deletedAt === null).map((h) => [h.date, h])
+    );
+
+    for (const h of input.payload.holidays) {
+      const matched =
+        (h.clientId ? existingHolidaysByClient.get(h.clientId) : undefined) ??
+        existingHolidaysByDate.get(h.date);
+
+      const incomingUpdatedAt =
+        typeof h.updatedAt === 'number' && h.updatedAt > 0 ? h.updatedAt : now;
+
+      if (matched) {
+        if (incomingUpdatedAt >= Number(matched.updatedAt) && matched.deletedAt === null) {
+          seq += 1n;
+          await tx.holiday.update({
+            where: { id: matched.id },
+            data: {
+              date: h.date,
+              reason: h.reason,
+              updatedAt: BigInt(incomingUpdatedAt),
+              serverSeq: seq,
+            },
+          });
+        }
+      } else {
+        const clientId =
+          typeof h.clientId === 'string' && h.clientId.length > 0 ? h.clientId : uuidFn();
+        seq += 1n;
+        const created = await tx.holiday.create({
+          data: {
+            userId,
+            clientId,
+            date: h.date,
+            reason: h.reason,
+            updatedAt: BigInt(incomingUpdatedAt),
+            serverSeq: seq,
+            deletedAt: null,
+          },
+        });
+        existingHolidaysByClient.set(created.clientId, created);
+        existingHolidaysByDate.set(created.date, created);
+      }
+    }
+
+    const updatedState = await tx.userSyncState.update({
+      where: { userId },
+      data: { seq },
+    });
+
+    await tx.userData.upsert({
+      where: { userId },
+      create: {
+        userId,
+        payload: input.payload as unknown as Prisma.InputJsonValue,
+        version: Number(seq),
+      },
+      update: {
+        payload: input.payload as unknown as Prisma.InputJsonValue,
+        version: Number(seq),
+      },
+    });
+
+    return {
+      conflict: false as const,
+      version: Number(seq),
+      updatedAt: updatedState.updatedAt,
+    };
+  });
+
+  if (txResult.conflict) {
+    const current = await buildLegacyBlobFromNormalized(userId, prismaClient);
+    return {
+      conflict: true,
+      version: current.version,
+      payload: current.payload,
+      updatedAt: current.updatedAt,
+    };
+  }
+
+  return txResult;
 }
