@@ -243,15 +243,7 @@ export const useSubjectsStore = create<SubjectsState>((set, get) => ({
   },
 
   updateSlots: (subjectId, slots) => {
-    queries.deleteSlotsForSubject(subjectId);
-    for (const slot of slots) {
-      queries.insertSlot({
-        subjectId,
-        weekday: slot.weekday,
-        startTime: slot.startTime,
-        endTime: slot.endTime,
-      });
-    }
+    queries.replaceSlotsForSubject(subjectId, slots);
     get().loadSubjects();
     triggerNotificationResync();
   },

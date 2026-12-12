@@ -20,6 +20,7 @@ import { generateUuid } from '../utils/uuid';
 
 const LEGACY_STORAGE_KEY_V1 = 'attendance_web_db_v1';
 const STORAGE_KEY_V2 = 'attendance_web_db_v2';
+export const TOMBSTONE_RETENTION_MS = 60 * 24 * 60 * 60 * 1000;
 
 export type CreateSubjectInput = Omit<SubjectInsert, 'clientId' | 'updatedAt' | 'deletedAt'> & {
   clientId?: string;
@@ -201,14 +202,13 @@ export function resetWebStoreCache(): void {
 
 export function getAllSubjects(includeArchived = false): SubjectRow[] {
   const store = readStore();
-  const list = includeArchived
-    ? store.subjects
-    : store.subjects.filter((s) => !s.archived);
+  const active = store.subjects.filter((s) => s.deletedAt === null);
+  const list = includeArchived ? active : active.filter((s) => !s.archived);
   return [...list].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export function getSubjectById(id: number): SubjectRow | undefined {
-  return readStore().subjects.find((s) => s.id === id);
+  return readStore().subjects.find((s) => s.id === id && s.deletedAt === null);
 }
 
 export function insertSubject(data: CreateSubjectInput): SubjectRow {
@@ -241,7 +241,7 @@ export function updateSubject(
   data: Partial<SubjectInsert>
 ): SubjectRow | undefined {
   const store = readStore();
-  const idx = store.subjects.findIndex((s) => s.id === id);
+  const idx = store.subjects.findIndex((s) => s.id === id && s.deletedAt === null);
   if (idx === -1) return undefined;
   store.subjects[idx] = {
     ...store.subjects[idx],
@@ -254,10 +254,21 @@ export function updateSubject(
 
 export function deleteSubject(id: number): void {
   const store = readStore();
-  store.subjects = store.subjects.filter((s) => s.id !== id);
-  store.classSlots = store.classSlots.filter((sl) => sl.subjectId !== id);
-  store.attendanceRecords = store.attendanceRecords.filter(
-    (r) => r.subjectId !== id
+  const now = Date.now();
+  store.subjects = store.subjects.map((s) =>
+    s.id === id && s.deletedAt === null
+      ? { ...s, deletedAt: now, updatedAt: now }
+      : s
+  );
+  store.classSlots = store.classSlots.map((sl) =>
+    sl.subjectId === id && sl.deletedAt === null
+      ? { ...sl, deletedAt: now, updatedAt: now }
+      : sl
+  );
+  store.attendanceRecords = store.attendanceRecords.map((r) =>
+    r.subjectId === id && r.deletedAt === null
+      ? { ...r, deletedAt: now, updatedAt: now }
+      : r
   );
   writeStore(store);
 }
@@ -274,32 +285,36 @@ export function archiveAllSubjects(): void {
   const store = readStore();
   const now = Date.now();
   store.subjects = store.subjects.map((s) =>
-    s.archived ? s : { ...s, archived: true, updatedAt: now }
+    s.deletedAt === null && !s.archived
+      ? { ...s, archived: true, updatedAt: now }
+      : s
   );
   writeStore(store);
 }
 
 export function getSlotsForSubject(subjectId: number): ClassSlotRow[] {
   return readStore()
-    .classSlots.filter((s) => s.subjectId === subjectId)
+    .classSlots.filter((s) => s.subjectId === subjectId && s.deletedAt === null)
     .sort((a, b) => a.weekday - b.weekday || a.startTime.localeCompare(b.startTime));
 }
 
 export function getAllSlots(): ClassSlotRow[] {
-  return [...readStore().classSlots].sort(
-    (a, b) => a.weekday - b.weekday || a.startTime.localeCompare(b.startTime)
-  );
+  return readStore()
+    .classSlots.filter((s) => s.deletedAt === null)
+    .sort((a, b) => a.weekday - b.weekday || a.startTime.localeCompare(b.startTime));
 }
 
 export function getSlotsForWeekday(weekday: number): ClassSlotRow[] {
   return readStore()
-    .classSlots.filter((s) => s.weekday === weekday)
+    .classSlots.filter((s) => s.weekday === weekday && s.deletedAt === null)
     .sort((a, b) => a.startTime.localeCompare(b.startTime));
 }
 
 export function insertSlot(data: CreateSlotInput): ClassSlotRow {
   const store = readStore();
-  const subjectRow = store.subjects.find((s) => s.id === data.subjectId);
+  const subjectRow = store.subjects.find(
+    (s) => s.id === data.subjectId && s.deletedAt === null
+  );
   const subjectClientId = data.subjectClientId ?? subjectRow?.clientId;
   if (!subjectClientId) {
     throw new Error(`Subject ${data.subjectId} not found`);
@@ -322,24 +337,84 @@ export function insertSlot(data: CreateSlotInput): ClassSlotRow {
 
 export function deleteSlot(id: number): void {
   const store = readStore();
-  store.classSlots = store.classSlots.filter((s) => s.id !== id);
+  const now = Date.now();
+  store.classSlots = store.classSlots.map((s) =>
+    s.id === id && s.deletedAt === null
+      ? { ...s, deletedAt: now, updatedAt: now }
+      : s
+  );
   writeStore(store);
 }
 
 export function deleteSlotsForSubject(subjectId: number): void {
   const store = readStore();
-  store.classSlots = store.classSlots.filter((s) => s.subjectId !== subjectId);
+  const now = Date.now();
+  store.classSlots = store.classSlots.map((s) =>
+    s.subjectId === subjectId && s.deletedAt === null
+      ? { ...s, deletedAt: now, updatedAt: now }
+      : s
+  );
+  writeStore(store);
+}
+
+export function replaceSlotsForSubject(
+  subjectId: number,
+  nextSlots: { weekday: number; startTime: string; endTime: string }[]
+): void {
+  const store = readStore();
+  const subjectRow = store.subjects.find(
+    (s) => s.id === subjectId && s.deletedAt === null
+  );
+  if (!subjectRow) {
+    throw new Error(`Subject ${subjectId} not found`);
+  }
+
+  const now = Date.now();
+  const slotKey = (s: { weekday: number; startTime: string; endTime: string }) =>
+    `${s.weekday}|${s.startTime}|${s.endTime}`;
+  const incomingKeys = new Set(nextSlots.map(slotKey));
+  const keptExistingKeys = new Set<string>();
+
+  store.classSlots = store.classSlots.map((s) => {
+    if (s.subjectId !== subjectId || s.deletedAt !== null) return s;
+    const k = slotKey(s);
+    if (incomingKeys.has(k) && !keptExistingKeys.has(k)) {
+      keptExistingKeys.add(k);
+      return s;
+    }
+    return { ...s, deletedAt: now, updatedAt: now };
+  });
+
+  const seenNew = new Set<string>();
+  for (const slot of nextSlots) {
+    const k = slotKey(slot);
+    if (keptExistingKeys.has(k) || seenNew.has(k)) continue;
+    seenNew.add(k);
+    store.classSlots.push({
+      id: store.nextIds.classSlots++,
+      clientId: generateUuid(),
+      subjectId,
+      subjectClientId: subjectRow.clientId,
+      weekday: slot.weekday,
+      startTime: slot.startTime,
+      endTime: slot.endTime,
+      updatedAt: now,
+      deletedAt: null,
+    });
+  }
   writeStore(store);
 }
 
 export function getRecordsForSubject(subjectId: number): AttendanceRecordRow[] {
   return readStore()
-    .attendanceRecords.filter((r) => r.subjectId === subjectId)
+    .attendanceRecords.filter((r) => r.subjectId === subjectId && r.deletedAt === null)
     .sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
 }
 
 export function getRecordsForDate(date: string): AttendanceRecordRow[] {
-  return readStore().attendanceRecords.filter((r) => r.date === date);
+  return readStore().attendanceRecords.filter(
+    (r) => r.date === date && r.deletedAt === null
+  );
 }
 
 export function getRecordForSlotAndDate(
@@ -347,7 +422,7 @@ export function getRecordForSlotAndDate(
   date: string
 ): AttendanceRecordRow | undefined {
   return readStore().attendanceRecords.find(
-    (r) => r.slotId === slotId && r.date === date
+    (r) => r.slotId === slotId && r.date === date && r.deletedAt === null
   );
 }
 
@@ -356,7 +431,9 @@ export function getRecordsInRange(
   end: string
 ): AttendanceRecordRow[] {
   return readStore()
-    .attendanceRecords.filter((r) => r.date >= start && r.date <= end)
+    .attendanceRecords.filter(
+      (r) => r.date >= start && r.date <= end && r.deletedAt === null
+    )
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
@@ -366,14 +443,15 @@ export function upsertRecord(data: UpsertRecordInput): AttendanceRecordRow {
   const now = data.updatedAt ?? Date.now();
   const idx = data.slotId
     ? store.attendanceRecords.findIndex(
-        (r) => r.slotId === data.slotId && r.date === data.date
+        (r) => r.slotId === data.slotId && r.date === data.date && r.deletedAt === null
       )
     : store.attendanceRecords.findIndex(
         (r) =>
           r.slotId === null &&
           r.subjectId === data.subjectId &&
           r.date === data.date &&
-          r.note === noteValue
+          r.note === noteValue &&
+          r.deletedAt === null
       );
 
   if (idx !== -1) {
@@ -388,7 +466,9 @@ export function upsertRecord(data: UpsertRecordInput): AttendanceRecordRow {
     return store.attendanceRecords[idx];
   }
 
-  const subjectRow = store.subjects.find((s) => s.id === data.subjectId);
+  const subjectRow = store.subjects.find(
+    (s) => s.id === data.subjectId && s.deletedAt === null
+  );
   const subjectClientId = data.subjectClientId ?? subjectRow?.clientId;
   if (!subjectClientId) {
     throw new Error(`Subject ${data.subjectId} not found`);
@@ -425,7 +505,9 @@ export function updateRecordById(
   note?: string
 ): AttendanceRecordRow | undefined {
   const store = readStore();
-  const idx = store.attendanceRecords.findIndex((r) => r.id === id);
+  const idx = store.attendanceRecords.findIndex(
+    (r) => r.id === id && r.deletedAt === null
+  );
   if (idx === -1) return undefined;
   store.attendanceRecords[idx] = {
     ...store.attendanceRecords[idx],
@@ -439,7 +521,12 @@ export function updateRecordById(
 
 export function deleteRecord(id: number): void {
   const store = readStore();
-  store.attendanceRecords = store.attendanceRecords.filter((r) => r.id !== id);
+  const now = Date.now();
+  store.attendanceRecords = store.attendanceRecords.map((r) =>
+    r.id === id && r.deletedAt === null
+      ? { ...r, deletedAt: now, updatedAt: now }
+      : r
+  );
   writeStore(store);
 }
 
@@ -447,7 +534,7 @@ export function getAttendanceCounts(
   subjectId: number
 ): { present: number; absent: number; noClass: number } {
   const records = readStore().attendanceRecords.filter(
-    (r) => r.subjectId === subjectId
+    (r) => r.subjectId === subjectId && r.deletedAt === null
   );
   let present = 0;
   let absent = 0;
@@ -463,21 +550,35 @@ export function getAttendanceCounts(
 }
 
 export function getAllHolidays(): HolidayRow[] {
-  return [...readStore().holidays].sort((a, b) => b.date.localeCompare(a.date));
+  return readStore()
+    .holidays.filter((h) => h.deletedAt === null)
+    .sort((a, b) => b.date.localeCompare(a.date));
 }
 
 export function getHolidayForDate(date: string): HolidayRow | undefined {
-  return readStore().holidays.find((h) => h.date === date);
+  return readStore().holidays.find(
+    (h) => h.date === date && h.deletedAt === null
+  );
 }
 
 export function insertHoliday(date: string, reason: string): HolidayRow {
   const store = readStore();
+  const now = Date.now();
+  const existing = store.holidays.find(
+    (h) => h.date === date && h.deletedAt === null
+  );
+  if (existing) {
+    existing.reason = reason;
+    existing.updatedAt = now;
+    writeStore(store);
+    return existing;
+  }
   const row: HolidayRow = {
     id: store.nextIds.holidays++,
     clientId: generateUuid(),
     date,
     reason,
-    updatedAt: Date.now(),
+    updatedAt: now,
     deletedAt: null,
   };
   store.holidays.push(row);
@@ -487,7 +588,12 @@ export function insertHoliday(date: string, reason: string): HolidayRow {
 
 export function deleteHoliday(id: number): void {
   const store = readStore();
-  store.holidays = store.holidays.filter((h) => h.id !== id);
+  const now = Date.now();
+  store.holidays = store.holidays.map((h) =>
+    h.id === id && h.deletedAt === null
+      ? { ...h, deletedAt: now, updatedAt: now }
+      : h
+  );
   writeStore(store);
 }
 
@@ -501,7 +607,9 @@ export function markDateRangeAsHoliday(
   const now = Date.now();
 
   for (const dateStr of dates) {
-    const existing = store.holidays.find((h) => h.date === dateStr);
+    const existing = store.holidays.find(
+      (h) => h.date === dateStr && h.deletedAt === null
+    );
     if (!existing) {
       store.holidays.push({
         id: store.nextIds.holidays++,
@@ -519,6 +627,73 @@ export function markDateRangeAsHoliday(
   writeStore(store);
 }
 
+export function purgeAckedTombstones(options?: {
+  now?: number;
+  maxAgeMs?: number;
+  unackedClientIds?: Set<string>;
+}): number {
+  const store = readStore();
+  const now = options?.now ?? Date.now();
+  const cutoff = now - (options?.maxAgeMs ?? TOMBSTONE_RETENTION_MS);
+  const unacked = options?.unackedClientIds ?? new Set<string>();
+  let purged = 0;
+
+  const isExpiredAndAcked = (row: { deletedAt: number | null; clientId: string }) =>
+    row.deletedAt !== null && row.deletedAt <= cutoff && !unacked.has(row.clientId);
+
+  const keptRecords = store.attendanceRecords.filter((r) => {
+    if (isExpiredAndAcked(r)) {
+      purged += 1;
+      return false;
+    }
+    return true;
+  });
+
+  const remainingSlotClients = new Set(
+    keptRecords
+      .map((r) => r.slotClientId)
+      .filter((x): x is string => typeof x === 'string')
+  );
+
+  const keptSlots = store.classSlots.filter((sl) => {
+    if (isExpiredAndAcked(sl) && !remainingSlotClients.has(sl.clientId)) {
+      purged += 1;
+      return false;
+    }
+    return true;
+  });
+
+  const remainingSubjectClients = new Set<string>();
+  for (const sl of keptSlots) remainingSubjectClients.add(sl.subjectClientId);
+  for (const r of keptRecords) remainingSubjectClients.add(r.subjectClientId);
+
+  const keptSubjects = store.subjects.filter((s) => {
+    if (isExpiredAndAcked(s) && !remainingSubjectClients.has(s.clientId)) {
+      purged += 1;
+      return false;
+    }
+    return true;
+  });
+
+  const keptHolidays = store.holidays.filter((h) => {
+    if (isExpiredAndAcked(h)) {
+      purged += 1;
+      return false;
+    }
+    return true;
+  });
+
+  if (purged > 0) {
+    store.attendanceRecords = keptRecords;
+    store.classSlots = keptSlots;
+    store.subjects = keptSubjects;
+    store.holidays = keptHolidays;
+    writeStore(store);
+  }
+
+  return purged;
+}
+
 export interface DatabaseBackupPayload {
   version: number;
   exportedAt: string;
@@ -533,10 +708,10 @@ export function exportAllData(): DatabaseBackupPayload {
   return {
     version: 2,
     exportedAt: new Date().toISOString(),
-    subjects: store.subjects,
-    classSlots: store.classSlots,
-    attendanceRecords: store.attendanceRecords,
-    holidays: store.holidays,
+    subjects: store.subjects.filter((s) => s.deletedAt === null),
+    classSlots: store.classSlots.filter((sl) => sl.deletedAt === null),
+    attendanceRecords: store.attendanceRecords.filter((r) => r.deletedAt === null),
+    holidays: store.holidays.filter((h) => h.deletedAt === null),
   };
 }
 

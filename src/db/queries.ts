@@ -1,4 +1,4 @@
-import { eq, and, desc, asc, gte, lte, isNull } from 'drizzle-orm';
+import { eq, and, desc, asc, gte, lte, isNull, isNotNull } from 'drizzle-orm';
 import { getDb, getSqlite } from './index';
 import { subjects, classSlots, attendanceRecords, holidays } from './schema';
 import type {
@@ -19,6 +19,8 @@ import {
 } from './migration';
 import { getDateRange } from '../utils/date';
 import { generateUuid } from '../utils/uuid';
+
+export const TOMBSTONE_RETENTION_MS = 60 * 24 * 60 * 60 * 1000;
 
 export type CreateSubjectInput = Omit<SubjectInsert, 'clientId' | 'updatedAt' | 'deletedAt'> & {
   clientId?: string;
@@ -50,19 +52,28 @@ export type UpsertRecordInput = Omit<
 export function getAllSubjects(includeArchived = false): SubjectRow[] {
   const db = getDb();
   if (includeArchived) {
-    return db.select().from(subjects).orderBy(asc(subjects.name)).all();
+    return db
+      .select()
+      .from(subjects)
+      .where(isNull(subjects.deletedAt))
+      .orderBy(asc(subjects.name))
+      .all();
   }
   return db
     .select()
     .from(subjects)
-    .where(eq(subjects.archived, false))
+    .where(and(isNull(subjects.deletedAt), eq(subjects.archived, false)))
     .orderBy(asc(subjects.name))
     .all();
 }
 
 export function getSubjectById(id: number): SubjectRow | undefined {
   const db = getDb();
-  return db.select().from(subjects).where(eq(subjects.id, id)).get();
+  return db
+    .select()
+    .from(subjects)
+    .where(and(eq(subjects.id, id), isNull(subjects.deletedAt)))
+    .get();
 }
 
 export function insertSubject(data: CreateSubjectInput): SubjectRow {
@@ -91,21 +102,42 @@ export function updateSubject(
       ...data,
       updatedAt: data.updatedAt ?? Date.now(),
     })
-    .where(eq(subjects.id, id))
+    .where(and(eq(subjects.id, id), isNull(subjects.deletedAt)))
     .returning()
     .get();
 }
 
 export function deleteSubject(id: number): void {
+  const sqlite = getSqlite();
   const db = getDb();
-  db.delete(subjects).where(eq(subjects.id, id)).run();
+  const now = Date.now();
+
+  sqlite.withTransactionSync(() => {
+    db.update(attendanceRecords)
+      .set({ deletedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(attendanceRecords.subjectId, id),
+          isNull(attendanceRecords.deletedAt)
+        )
+      )
+      .run();
+    db.update(classSlots)
+      .set({ deletedAt: now, updatedAt: now })
+      .where(and(eq(classSlots.subjectId, id), isNull(classSlots.deletedAt)))
+      .run();
+    db.update(subjects)
+      .set({ deletedAt: now, updatedAt: now })
+      .where(and(eq(subjects.id, id), isNull(subjects.deletedAt)))
+      .run();
+  });
 }
 
 export function archiveSubject(id: number): void {
   const db = getDb();
   db.update(subjects)
     .set({ archived: true, updatedAt: Date.now() })
-    .where(eq(subjects.id, id))
+    .where(and(eq(subjects.id, id), isNull(subjects.deletedAt)))
     .run();
 }
 
@@ -113,7 +145,7 @@ export function unarchiveSubject(id: number): void {
   const db = getDb();
   db.update(subjects)
     .set({ archived: false, updatedAt: Date.now() })
-    .where(eq(subjects.id, id))
+    .where(and(eq(subjects.id, id), isNull(subjects.deletedAt)))
     .run();
 }
 
@@ -121,7 +153,7 @@ export function archiveAllSubjects(): void {
   const db = getDb();
   db.update(subjects)
     .set({ archived: true, updatedAt: Date.now() })
-    .where(eq(subjects.archived, false))
+    .where(and(eq(subjects.archived, false), isNull(subjects.deletedAt)))
     .run();
 }
 
@@ -130,7 +162,9 @@ export function getSlotsForSubject(subjectId: number): ClassSlotRow[] {
   return db
     .select()
     .from(classSlots)
-    .where(eq(classSlots.subjectId, subjectId))
+    .where(
+      and(eq(classSlots.subjectId, subjectId), isNull(classSlots.deletedAt))
+    )
     .orderBy(asc(classSlots.weekday), asc(classSlots.startTime))
     .all();
 }
@@ -140,6 +174,7 @@ export function getAllSlots(): ClassSlotRow[] {
   return db
     .select()
     .from(classSlots)
+    .where(isNull(classSlots.deletedAt))
     .orderBy(asc(classSlots.weekday), asc(classSlots.startTime))
     .all();
 }
@@ -149,7 +184,7 @@ export function getSlotsForWeekday(weekday: number): ClassSlotRow[] {
   return db
     .select()
     .from(classSlots)
-    .where(eq(classSlots.weekday, weekday))
+    .where(and(eq(classSlots.weekday, weekday), isNull(classSlots.deletedAt)))
     .orderBy(asc(classSlots.startTime))
     .all();
 }
@@ -159,7 +194,7 @@ export function insertSlot(data: CreateSlotInput): ClassSlotRow {
   const subjectRow = db
     .select()
     .from(subjects)
-    .where(eq(subjects.id, data.subjectId))
+    .where(and(eq(subjects.id, data.subjectId), isNull(subjects.deletedAt)))
     .get();
   const subjectClientId = data.subjectClientId ?? subjectRow?.clientId;
   if (!subjectClientId) {
@@ -180,12 +215,82 @@ export function insertSlot(data: CreateSlotInput): ClassSlotRow {
 
 export function deleteSlot(id: number): void {
   const db = getDb();
-  db.delete(classSlots).where(eq(classSlots.id, id)).run();
+  const now = Date.now();
+  db.update(classSlots)
+    .set({ deletedAt: now, updatedAt: now })
+    .where(and(eq(classSlots.id, id), isNull(classSlots.deletedAt)))
+    .run();
 }
 
 export function deleteSlotsForSubject(subjectId: number): void {
   const db = getDb();
-  db.delete(classSlots).where(eq(classSlots.subjectId, subjectId)).run();
+  const now = Date.now();
+  db.update(classSlots)
+    .set({ deletedAt: now, updatedAt: now })
+    .where(and(eq(classSlots.subjectId, subjectId), isNull(classSlots.deletedAt)))
+    .run();
+}
+
+export function replaceSlotsForSubject(
+  subjectId: number,
+  nextSlots: { weekday: number; startTime: string; endTime: string }[]
+): void {
+  const sqlite = getSqlite();
+  const db = getDb();
+  const now = Date.now();
+  const slotKey = (s: { weekday: number; startTime: string; endTime: string }) =>
+    `${s.weekday}|${s.startTime}|${s.endTime}`;
+
+  sqlite.withTransactionSync(() => {
+    const subjectRow = db
+      .select()
+      .from(subjects)
+      .where(and(eq(subjects.id, subjectId), isNull(subjects.deletedAt)))
+      .get();
+    if (!subjectRow) {
+      throw new Error(`Subject ${subjectId} not found`);
+    }
+
+    const existing = db
+      .select()
+      .from(classSlots)
+      .where(and(eq(classSlots.subjectId, subjectId), isNull(classSlots.deletedAt)))
+      .all();
+
+    const remainingIncoming = new Set(nextSlots.map(slotKey));
+    const keptExistingKeys = new Set<string>();
+
+    for (const slot of existing) {
+      const k = slotKey(slot);
+      if (remainingIncoming.has(k) && !keptExistingKeys.has(k)) {
+        keptExistingKeys.add(k);
+      } else {
+        db.update(classSlots)
+          .set({ deletedAt: now, updatedAt: now })
+          .where(eq(classSlots.id, slot.id))
+          .run();
+      }
+    }
+
+    const seenNew = new Set<string>();
+    for (const slot of nextSlots) {
+      const k = slotKey(slot);
+      if (keptExistingKeys.has(k) || seenNew.has(k)) continue;
+      seenNew.add(k);
+      db.insert(classSlots)
+        .values({
+          clientId: generateUuid(),
+          subjectId,
+          subjectClientId: subjectRow.clientId,
+          weekday: slot.weekday,
+          startTime: slot.startTime,
+          endTime: slot.endTime,
+          updatedAt: now,
+          deletedAt: null,
+        })
+        .run();
+    }
+  });
 }
 
 export function getRecordsForSubject(subjectId: number): AttendanceRecordRow[] {
@@ -193,7 +298,12 @@ export function getRecordsForSubject(subjectId: number): AttendanceRecordRow[] {
   return db
     .select()
     .from(attendanceRecords)
-    .where(eq(attendanceRecords.subjectId, subjectId))
+    .where(
+      and(
+        eq(attendanceRecords.subjectId, subjectId),
+        isNull(attendanceRecords.deletedAt)
+      )
+    )
     .orderBy(desc(attendanceRecords.date), desc(attendanceRecords.id))
     .all();
 }
@@ -203,7 +313,9 @@ export function getRecordsForDate(date: string): AttendanceRecordRow[] {
   return db
     .select()
     .from(attendanceRecords)
-    .where(eq(attendanceRecords.date, date))
+    .where(
+      and(eq(attendanceRecords.date, date), isNull(attendanceRecords.deletedAt))
+    )
     .all();
 }
 
@@ -218,7 +330,8 @@ export function getRecordForSlotAndDate(
     .where(
       and(
         eq(attendanceRecords.slotId, slotId),
-        eq(attendanceRecords.date, date)
+        eq(attendanceRecords.date, date),
+        isNull(attendanceRecords.deletedAt)
       )
     )
     .get();
@@ -235,7 +348,8 @@ export function getRecordsInRange(
     .where(
       and(
         gte(attendanceRecords.date, start),
-        lte(attendanceRecords.date, end)
+        lte(attendanceRecords.date, end),
+        isNull(attendanceRecords.deletedAt)
       )
     )
     .orderBy(asc(attendanceRecords.date))
@@ -253,7 +367,8 @@ export function upsertRecord(data: UpsertRecordInput): AttendanceRecordRow {
         .where(
           and(
             eq(attendanceRecords.slotId, data.slotId),
-            eq(attendanceRecords.date, data.date)
+            eq(attendanceRecords.date, data.date),
+            isNull(attendanceRecords.deletedAt)
           )
         )
         .get()
@@ -265,7 +380,8 @@ export function upsertRecord(data: UpsertRecordInput): AttendanceRecordRow {
             isNull(attendanceRecords.slotId),
             eq(attendanceRecords.subjectId, data.subjectId),
             eq(attendanceRecords.date, data.date),
-            eq(attendanceRecords.note, noteValue)
+            eq(attendanceRecords.note, noteValue),
+            isNull(attendanceRecords.deletedAt)
           )
         )
         .get();
@@ -287,7 +403,7 @@ export function upsertRecord(data: UpsertRecordInput): AttendanceRecordRow {
   const subjectRow = db
     .select()
     .from(subjects)
-    .where(eq(subjects.id, data.subjectId))
+    .where(and(eq(subjects.id, data.subjectId), isNull(subjects.deletedAt)))
     .get();
   const subjectClientId = data.subjectClientId ?? subjectRow?.clientId;
   if (!subjectClientId) {
@@ -335,14 +451,18 @@ export function updateRecordById(
   return db
     .update(attendanceRecords)
     .set(patch)
-    .where(eq(attendanceRecords.id, id))
+    .where(and(eq(attendanceRecords.id, id), isNull(attendanceRecords.deletedAt)))
     .returning()
     .get();
 }
 
 export function deleteRecord(id: number): void {
   const db = getDb();
-  db.delete(attendanceRecords).where(eq(attendanceRecords.id, id)).run();
+  const now = Date.now();
+  db.update(attendanceRecords)
+    .set({ deletedAt: now, updatedAt: now })
+    .where(and(eq(attendanceRecords.id, id), isNull(attendanceRecords.deletedAt)))
+    .run();
 }
 
 export function getAttendanceCounts(
@@ -352,7 +472,12 @@ export function getAttendanceCounts(
   const records = db
     .select()
     .from(attendanceRecords)
-    .where(eq(attendanceRecords.subjectId, subjectId))
+    .where(
+      and(
+        eq(attendanceRecords.subjectId, subjectId),
+        isNull(attendanceRecords.deletedAt)
+      )
+    )
     .all();
 
   let present = 0;
@@ -370,23 +495,46 @@ export function getAttendanceCounts(
 
 export function getAllHolidays(): HolidayRow[] {
   const db = getDb();
-  return db.select().from(holidays).orderBy(desc(holidays.date)).all();
+  return db
+    .select()
+    .from(holidays)
+    .where(isNull(holidays.deletedAt))
+    .orderBy(desc(holidays.date))
+    .all();
 }
 
 export function getHolidayForDate(date: string): HolidayRow | undefined {
   const db = getDb();
-  return db.select().from(holidays).where(eq(holidays.date, date)).get();
+  return db
+    .select()
+    .from(holidays)
+    .where(and(eq(holidays.date, date), isNull(holidays.deletedAt)))
+    .get();
 }
 
 export function insertHoliday(date: string, reason: string): HolidayRow {
   const db = getDb();
+  const now = Date.now();
+  const existing = db
+    .select()
+    .from(holidays)
+    .where(and(eq(holidays.date, date), isNull(holidays.deletedAt)))
+    .get();
+  if (existing) {
+    return db
+      .update(holidays)
+      .set({ reason, updatedAt: now })
+      .where(eq(holidays.id, existing.id))
+      .returning()
+      .get();
+  }
   return db
     .insert(holidays)
     .values({
       clientId: generateUuid(),
       date,
       reason,
-      updatedAt: Date.now(),
+      updatedAt: now,
       deletedAt: null,
     })
     .returning()
@@ -395,7 +543,11 @@ export function insertHoliday(date: string, reason: string): HolidayRow {
 
 export function deleteHoliday(id: number): void {
   const db = getDb();
-  db.delete(holidays).where(eq(holidays.id, id)).run();
+  const now = Date.now();
+  db.update(holidays)
+    .set({ deletedAt: now, updatedAt: now })
+    .where(and(eq(holidays.id, id), isNull(holidays.deletedAt)))
+    .run();
 }
 
 export function markDateRangeAsHoliday(
@@ -411,7 +563,7 @@ export function markDateRangeAsHoliday(
     const existing = db
       .select()
       .from(holidays)
-      .where(eq(holidays.date, dateStr))
+      .where(and(eq(holidays.date, dateStr), isNull(holidays.deletedAt)))
       .get();
     if (!existing) {
       db.insert(holidays)
@@ -432,6 +584,116 @@ export function markDateRangeAsHoliday(
   }
 }
 
+export function purgeAckedTombstones(options?: {
+  now?: number;
+  maxAgeMs?: number;
+  unackedClientIds?: Set<string>;
+}): number {
+  const sqlite = getSqlite();
+  const db = getDb();
+  const now = options?.now ?? Date.now();
+  const cutoff = now - (options?.maxAgeMs ?? TOMBSTONE_RETENTION_MS);
+  const unacked = options?.unackedClientIds ?? new Set<string>();
+  let purged = 0;
+
+  sqlite.withTransactionSync(() => {
+    const expiredRecords = db
+      .select()
+      .from(attendanceRecords)
+      .where(isNotNull(attendanceRecords.deletedAt))
+      .all()
+      .filter(
+        (r) =>
+          r.deletedAt !== null &&
+          r.deletedAt <= cutoff &&
+          !unacked.has(r.clientId)
+      );
+
+    for (const r of expiredRecords) {
+      db.delete(attendanceRecords).where(eq(attendanceRecords.id, r.id)).run();
+      purged += 1;
+    }
+
+    const remainingSlotClients = new Set(
+      db
+        .select({ slotClientId: attendanceRecords.slotClientId })
+        .from(attendanceRecords)
+        .all()
+        .map((r) => r.slotClientId)
+        .filter((x): x is string => typeof x === 'string')
+    );
+
+    const expiredSlots = db
+      .select()
+      .from(classSlots)
+      .where(isNotNull(classSlots.deletedAt))
+      .all()
+      .filter(
+        (sl) =>
+          sl.deletedAt !== null &&
+          sl.deletedAt <= cutoff &&
+          !unacked.has(sl.clientId) &&
+          !remainingSlotClients.has(sl.clientId)
+      );
+
+    for (const sl of expiredSlots) {
+      db.delete(classSlots).where(eq(classSlots.id, sl.id)).run();
+      purged += 1;
+    }
+
+    const remainingSubjectClients = new Set<string>();
+    for (const sl of db
+      .select({ subjectClientId: classSlots.subjectClientId })
+      .from(classSlots)
+      .all()) {
+      remainingSubjectClients.add(sl.subjectClientId);
+    }
+    for (const r of db
+      .select({ subjectClientId: attendanceRecords.subjectClientId })
+      .from(attendanceRecords)
+      .all()) {
+      remainingSubjectClients.add(r.subjectClientId);
+    }
+
+    const expiredSubjects = db
+      .select()
+      .from(subjects)
+      .where(isNotNull(subjects.deletedAt))
+      .all()
+      .filter(
+        (s) =>
+          s.deletedAt !== null &&
+          s.deletedAt <= cutoff &&
+          !unacked.has(s.clientId) &&
+          !remainingSubjectClients.has(s.clientId)
+      );
+
+    for (const s of expiredSubjects) {
+      db.delete(subjects).where(eq(subjects.id, s.id)).run();
+      purged += 1;
+    }
+
+    const expiredHolidays = db
+      .select()
+      .from(holidays)
+      .where(isNotNull(holidays.deletedAt))
+      .all()
+      .filter(
+        (h) =>
+          h.deletedAt !== null &&
+          h.deletedAt <= cutoff &&
+          !unacked.has(h.clientId)
+      );
+
+    for (const h of expiredHolidays) {
+      db.delete(holidays).where(eq(holidays.id, h.id)).run();
+      purged += 1;
+    }
+  });
+
+  return purged;
+}
+
 export interface DatabaseBackupPayload {
   version: number;
   exportedAt: string;
@@ -446,10 +708,14 @@ export function exportAllData(): DatabaseBackupPayload {
   return {
     version: 2,
     exportedAt: new Date().toISOString(),
-    subjects: db.select().from(subjects).all(),
-    classSlots: db.select().from(classSlots).all(),
-    attendanceRecords: db.select().from(attendanceRecords).all(),
-    holidays: db.select().from(holidays).all(),
+    subjects: db.select().from(subjects).where(isNull(subjects.deletedAt)).all(),
+    classSlots: db.select().from(classSlots).where(isNull(classSlots.deletedAt)).all(),
+    attendanceRecords: db
+      .select()
+      .from(attendanceRecords)
+      .where(isNull(attendanceRecords.deletedAt))
+      .all(),
+    holidays: db.select().from(holidays).where(isNull(holidays.deletedAt)).all(),
   };
 }
 
