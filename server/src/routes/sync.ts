@@ -3,6 +3,13 @@ import { Prisma } from '@prisma/client';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { prisma } from '../prisma';
+import {
+  cleanupExpiredProcessedOps,
+  deltaPushBodySchema,
+  processDeltaPull,
+  processDeltaPush,
+  pullQuerySchema,
+} from '../services/syncV2';
 
 const router = Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback-secret';
@@ -177,6 +184,49 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
   } catch (err) {
     console.error('Save sync error:', err);
     res.status(500).json({ message: 'could not save user data' });
+  }
+});
+
+router.post('/delta', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    const parsed = deltaPushBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        message: parsed.error.errors[0]?.message ?? 'invalid delta payload',
+      });
+      return;
+    }
+
+    const result = await processDeltaPush(req.userId!, parsed.data);
+    cleanupExpiredProcessedOps().catch(() => {});
+    res.json(result);
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({
+        message: err.errors[0]?.message ?? 'invalid delta op data',
+      });
+      return;
+    }
+    console.error('Delta push error:', err);
+    res.status(500).json({ message: 'could not process delta sync' });
+  }
+});
+
+router.get('/pull', authMiddleware, async (req: AuthRequest, res: Response) => {
+  try {
+    const parsed = pullQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      res.status(400).json({
+        message: parsed.error.errors[0]?.message ?? 'invalid pull query',
+      });
+      return;
+    }
+
+    const result = await processDeltaPull(req.userId!, parsed.data);
+    res.json(result);
+  } catch (err) {
+    console.error('Delta pull error:', err);
+    res.status(500).json({ message: 'could not pull sync changes' });
   }
 });
 
