@@ -50,6 +50,10 @@ let inFlightPull: Promise<SyncResult> | null = null;
 let pendingRerun = false;
 let retryAttempt = 0;
 let mutationEpoch = 0;
+let lastPullAt = 0;
+
+const REFRESH_THROTTLE_MS = 3000;
+const MAX_CONFLICT_RETRIES = 2;
 
 async function readStorageItem(key: string): Promise<string | null> {
   if (Platform.OS === 'web') {
@@ -269,6 +273,7 @@ export async function pullCloudData(options?: {
         await useSubjectsStore.getState().resyncNotifications();
       }
 
+      lastPullAt = Date.now();
       await persistCleanState(serverVersion);
       return { ok: true, status: res.status };
     } catch (err) {
@@ -283,7 +288,115 @@ export async function pullCloudData(options?: {
   return inFlightPull;
 }
 
-export async function pushCloudData(): Promise<SyncResult> {
+function mergeBackupPayloads(
+  server: DatabaseBackupPayload,
+  local: DatabaseBackupPayload
+): DatabaseBackupPayload {
+  const maxId = (items: { id: number }[]) =>
+    items.reduce((max, item) => Math.max(max, item.id), 0);
+
+  let nextSubjectId = Math.max(maxId(local.subjects), maxId(server.subjects)) + 1;
+  let nextSlotId = Math.max(maxId(local.classSlots), maxId(server.classSlots)) + 1;
+  let nextRecId =
+    Math.max(maxId(local.attendanceRecords), maxId(server.attendanceRecords)) + 1;
+  let nextHolidayId = Math.max(maxId(local.holidays), maxId(server.holidays)) + 1;
+
+  const subjects = [...local.subjects];
+  const subjectKeyToId = new Map<string, number>();
+  for (const s of local.subjects) {
+    subjectKeyToId.set(`${s.name.trim().toLowerCase()}|${s.type}`, s.id);
+  }
+  const serverToMergedSubjectId = new Map<number, number>();
+  for (const s of server.subjects) {
+    const key = `${s.name.trim().toLowerCase()}|${s.type}`;
+    const existingId = subjectKeyToId.get(key);
+    if (existingId !== undefined) {
+      serverToMergedSubjectId.set(s.id, existingId);
+    } else {
+      const assignedId = !subjects.some((x) => x.id === s.id)
+        ? s.id
+        : nextSubjectId++;
+      subjects.push({ ...s, id: assignedId });
+      subjectKeyToId.set(key, assignedId);
+      serverToMergedSubjectId.set(s.id, assignedId);
+    }
+  }
+
+  const classSlots = [...local.classSlots];
+  const slotKeyToId = new Map<string, number>();
+  for (const sl of local.classSlots) {
+    slotKeyToId.set(`${sl.subjectId}|${sl.weekday}|${sl.startTime}|${sl.endTime}`, sl.id);
+  }
+  const serverToMergedSlotId = new Map<number, number>();
+  for (const sl of server.classSlots) {
+    const mergedSubjectId = serverToMergedSubjectId.get(sl.subjectId);
+    if (mergedSubjectId === undefined) continue;
+    const key = `${mergedSubjectId}|${sl.weekday}|${sl.startTime}|${sl.endTime}`;
+    const existingSlotId = slotKeyToId.get(key);
+    if (existingSlotId !== undefined) {
+      serverToMergedSlotId.set(sl.id, existingSlotId);
+    } else {
+      const assignedSlotId = !classSlots.some((x) => x.id === sl.id) ? sl.id : nextSlotId++;
+      classSlots.push({ ...sl, id: assignedSlotId, subjectId: mergedSubjectId });
+      slotKeyToId.set(key, assignedSlotId);
+      serverToMergedSlotId.set(sl.id, assignedSlotId);
+    }
+  }
+
+  const attendanceRecords = [...local.attendanceRecords];
+  const recKeys = new Set<string>();
+  for (const r of local.attendanceRecords) {
+    const key =
+      r.slotId !== null
+        ? `slot|${r.subjectId}|${r.slotId}|${r.date}`
+        : `extra|${r.subjectId}|${r.date}|${r.note}`;
+    recKeys.add(key);
+  }
+  for (const r of server.attendanceRecords) {
+    const mergedSubjectId = serverToMergedSubjectId.get(r.subjectId);
+    if (mergedSubjectId === undefined) continue;
+    const mergedSlotId =
+      r.slotId !== null ? (serverToMergedSlotId.get(r.slotId) ?? null) : null;
+    if (r.slotId !== null && mergedSlotId === null) continue;
+    const key =
+      mergedSlotId !== null
+        ? `slot|${mergedSubjectId}|${mergedSlotId}|${r.date}`
+        : `extra|${mergedSubjectId}|${r.date}|${r.note}`;
+    if (!recKeys.has(key)) {
+      const assignedRecId = !attendanceRecords.some((x) => x.id === r.id)
+        ? r.id
+        : nextRecId++;
+      attendanceRecords.push({
+        ...r,
+        id: assignedRecId,
+        subjectId: mergedSubjectId,
+        slotId: mergedSlotId,
+      });
+      recKeys.add(key);
+    }
+  }
+
+  const holidays = [...local.holidays];
+  const holidayDates = new Set(local.holidays.map((h) => h.date));
+  for (const h of server.holidays) {
+    if (!holidayDates.has(h.date)) {
+      const assignedId = !holidays.some((x) => x.id === h.id) ? h.id : nextHolidayId++;
+      holidays.push({ ...h, id: assignedId });
+      holidayDates.add(h.date);
+    }
+  }
+
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    subjects,
+    classSlots,
+    attendanceRecords,
+    holidays,
+  };
+}
+
+export async function pushCloudData(conflictAttempt = 0): Promise<SyncResult> {
   const { user, token } = useAuthStore.getState();
   if (!user || !token) {
     return { ok: false, status: 401 };
@@ -294,6 +407,7 @@ export async function pushCloudData(): Promise<SyncResult> {
 
   try {
     const payload = exportAllData();
+    const baseVersion = useSyncStore.getState().serverVersion;
     const base = API_BASE_URL.replace(/\/+$/, '');
     const res = await fetch(`${base}/api/sync`, {
       method: 'POST',
@@ -301,13 +415,53 @@ export async function pushCloudData(): Promise<SyncResult> {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ payload }),
+      body: JSON.stringify({ payload, baseVersion }),
     });
 
     if (res.status === 401) {
       clearTimers();
       useSyncStore.getState().setSyncState({ status: 'authExpired' });
       return { ok: false, status: 401 };
+    }
+
+    if (res.status === 409) {
+      const conflictData = (await res.json().catch(() => ({}))) as {
+        version?: number;
+        payload?: DatabaseBackupPayload | null;
+      };
+      const serverVersion =
+        typeof conflictData.version === 'number' && Number.isFinite(conflictData.version)
+          ? conflictData.version
+          : useSyncStore.getState().serverVersion;
+
+      useSyncStore.getState().setSyncState({ serverVersion });
+      await writeStorageItem(SYNC_VERSION_KEY, String(serverVersion)).catch(() => {});
+
+      const serverPayload = conflictData.payload;
+      if (!useSyncStore.getState().isDirty) {
+        if (serverPayload && Array.isArray(serverPayload.subjects)) {
+          restoreAllData(serverPayload);
+          useSubjectsStore.getState().loadSubjects();
+          useSubjectsStore.getState().loadHolidays();
+          await useSubjectsStore.getState().resyncNotifications();
+        }
+        await persistCleanState(serverVersion);
+        return { ok: true, status: 200 };
+      }
+
+      if (serverPayload && Array.isArray(serverPayload.subjects)) {
+        const merged = mergeBackupPayloads(serverPayload, exportAllData());
+        restoreAllData(merged);
+        useSubjectsStore.getState().loadSubjects();
+        useSubjectsStore.getState().loadHolidays();
+        await useSubjectsStore.getState().resyncNotifications();
+      }
+
+      if (conflictAttempt < MAX_CONFLICT_RETRIES) {
+        return pushCloudData(conflictAttempt + 1);
+      }
+      useSyncStore.getState().setSyncState({ status: 'offline' });
+      return { ok: false, status: 409 };
     }
 
     if (!res.ok) {
@@ -319,7 +473,7 @@ export async function pushCloudData(): Promise<SyncResult> {
     const nextVersion =
       typeof data.version === 'number' && Number.isFinite(data.version)
         ? data.version
-        : useSyncStore.getState().serverVersion;
+        : baseVersion + 1;
 
     retryAttempt = 0;
 
@@ -328,6 +482,7 @@ export async function pushCloudData(): Promise<SyncResult> {
     } else {
       pendingRerun = true;
       useSyncStore.getState().setSyncState({ serverVersion: nextVersion });
+      await writeStorageItem(SYNC_VERSION_KEY, String(nextVersion)).catch(() => {});
     }
 
     return { ok: true, status: res.status };
@@ -411,4 +566,20 @@ export async function syncOnSessionStart(): Promise<SyncResult> {
   }
 
   return pullCloudData({ skipIfMutatedAfter: mutationEpoch });
+}
+
+export async function refreshCloudIfOnline(options?: {
+  force?: boolean;
+}): Promise<SyncResult> {
+  const { user, token } = useAuthStore.getState();
+  if (!user || !token || useSyncStore.getState().status === 'authExpired') {
+    return { ok: false, status: 401 };
+  }
+
+  const now = Date.now();
+  if (!options?.force && !useSyncStore.getState().isDirty && now - lastPullAt < REFRESH_THROTTLE_MS) {
+    return { ok: true, status: 200 };
+  }
+
+  return syncOnSessionStart();
 }

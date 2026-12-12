@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { StyleSheet } from 'react-native';
+import { AppState, Platform, StyleSheet } from 'react-native';
 import { DefaultTheme, Stack, ThemeProvider, type Theme } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { NavigationBar } from 'expo-navigation-bar';
@@ -18,7 +18,11 @@ import {
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { initializeDb } from '../src/db';
 import { useAuthStore, useSettingsStore, useSubjectsStore } from '../src/store';
-import { initializeSyncState, syncOnSessionStart } from '../src/services/cloudSync';
+import {
+  initializeSyncState,
+  refreshCloudIfOnline,
+  syncOnSessionStart,
+} from '../src/services/cloudSync';
 import { colors } from '../src/theme';
 import {
   setupNotificationResponseHandler,
@@ -116,6 +120,33 @@ export default function RootLayout() {
     return () => {
       isMounted = false;
       subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' && useAuthStore.getState().user) {
+        refreshCloudIfOnline().catch(() => {});
+      }
+    });
+
+    const handleWebFocusOrOnline = () => {
+      if (useAuthStore.getState().user) {
+        refreshCloudIfOnline().catch(() => {});
+      }
+    };
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      window.addEventListener('focus', handleWebFocusOrOnline);
+      window.addEventListener('online', handleWebFocusOrOnline);
+    }
+
+    return () => {
+      appStateSub.remove();
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleWebFocusOrOnline);
+        window.removeEventListener('online', handleWebFocusOrOnline);
+      }
     };
   }, []);
 
