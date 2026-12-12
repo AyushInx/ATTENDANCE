@@ -1,10 +1,65 @@
 import { Router, Request, Response } from 'express';
-import { PrismaClient } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import jwt from 'jsonwebtoken';
+import { z } from 'zod';
+import { prisma } from '../prisma';
 
-const prisma = new PrismaClient();
 const router = Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback-secret';
+
+const syncPayloadSchema = z.object({
+  version: z.number().int().nonnegative(),
+  exportedAt: z.string().min(1),
+  subjects: z.array(
+    z.object({
+      id: z.number().int(),
+      name: z.string(),
+      color: z.string(),
+      colorTint: z.string(),
+      teacher: z.string(),
+      room: z.string(),
+      target: z.number().min(0).max(100),
+      type: z.enum(['lecture', 'lab', 'tutorial']),
+      initialPresent: z.number().int().min(0),
+      initialAbsent: z.number().int().min(0),
+      startDate: z.string().nullable(),
+      archived: z.boolean(),
+      createdAt: z.string(),
+    })
+  ),
+  classSlots: z.array(
+    z.object({
+      id: z.number().int(),
+      subjectId: z.number().int(),
+      weekday: z.number().int().min(0).max(6),
+      startTime: z.string(),
+      endTime: z.string(),
+    })
+  ),
+  attendanceRecords: z.array(
+    z.object({
+      id: z.number().int(),
+      slotId: z.number().int().nullable(),
+      subjectId: z.number().int(),
+      date: z.string(),
+      status: z.enum(['present', 'absent', 'no_class']),
+      isExtra: z.boolean(),
+      note: z.string(),
+    })
+  ),
+  holidays: z.array(
+    z.object({
+      id: z.number().int(),
+      date: z.string(),
+      reason: z.string(),
+    })
+  ),
+});
+
+const syncBodySchema = z.object({
+  payload: syncPayloadSchema,
+  baseVersion: z.number().int().nonnegative().optional(),
+});
 
 interface AuthRequest extends Request {
   userId?: string;
@@ -26,7 +81,6 @@ function authMiddleware(req: AuthRequest, res: Response, next: () => void) {
   }
 }
 
-// GET /api/sync - get latest user timetable & attendance data
 router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
   try {
     const record = await prisma.userData.findUnique({
@@ -43,22 +97,16 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
   }
 });
 
-// POST /api/sync - save or update user timetable & attendance data with optimistic concurrency
 router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
   try {
-    const { payload, baseVersion } = req.body as {
-      payload?: unknown;
-      baseVersion?: unknown;
-    };
-    if (!payload || typeof payload !== 'object') {
-      res.status(400).json({ message: 'invalid payload format' });
+    const parsed = syncBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ message: parsed.error.errors[0]?.message ?? 'invalid payload format' });
       return;
     }
 
-    const expectedVersion =
-      typeof baseVersion === 'number' && Number.isFinite(baseVersion)
-        ? baseVersion
-        : undefined;
+    const { payload, baseVersion } = parsed.data;
+    const jsonPayload = payload as unknown as Prisma.InputJsonValue;
 
     const result = await prisma.$transaction(async (tx) => {
       const existing = await tx.userData.findUnique({
@@ -66,7 +114,7 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
       });
 
       if (!existing) {
-        if (expectedVersion !== undefined && expectedVersion !== 0) {
+        if (baseVersion !== undefined && baseVersion !== 0) {
           return {
             conflict: true as const,
             version: 0,
@@ -77,7 +125,7 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         const created = await tx.userData.create({
           data: {
             userId: req.userId!,
-            payload: payload as object,
+            payload: jsonPayload,
             version: 1,
           },
         });
@@ -88,7 +136,7 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         };
       }
 
-      if (expectedVersion !== undefined && existing.version !== expectedVersion) {
+      if (baseVersion !== undefined && existing.version !== baseVersion) {
         return {
           conflict: true as const,
           version: existing.version,
@@ -100,7 +148,7 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
       const updated = await tx.userData.update({
         where: { userId: req.userId! },
         data: {
-          payload: payload as object,
+          payload: jsonPayload,
           version: { increment: 1 },
         },
       });
