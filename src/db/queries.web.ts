@@ -85,6 +85,12 @@ function emptyStore(): WebStoreData {
 }
 
 let cachedStore: WebStoreData | null = null;
+let customStorage: StorageLike | null = null;
+
+export function setWebStorageForTesting(storage: StorageLike | null): void {
+  customStorage = storage;
+  cachedStore = null;
+}
 
 function subjectToOutboxData(s: SubjectRow): Record<string, unknown> {
   return {
@@ -261,23 +267,33 @@ export function migrateWebStorageData(
   return fresh;
 }
 
+function getActiveStorage(): StorageLike | null {
+  if (customStorage !== null) return customStorage;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    return window.localStorage;
+  }
+  return null;
+}
+
 function readStore(): WebStoreData {
   if (cachedStore !== null) {
     return cachedStore;
   }
-  if (typeof window === 'undefined' || !window.localStorage) {
+  const storage = getActiveStorage();
+  if (!storage) {
     cachedStore = emptyStore();
     return cachedStore;
   }
-  cachedStore = migrateWebStorageData(window.localStorage);
+  cachedStore = migrateWebStorageData(storage);
   return cachedStore;
 }
 
 function writeStore(data: WebStoreData): void {
   cachedStore = data;
-  if (typeof window !== 'undefined' && window.localStorage) {
+  const storage = getActiveStorage();
+  if (storage) {
     try {
-      window.localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(data));
+      storage.setItem(STORAGE_KEY_V2, JSON.stringify(data));
     } catch {
     }
   }
