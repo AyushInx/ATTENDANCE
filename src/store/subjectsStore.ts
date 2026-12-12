@@ -411,10 +411,14 @@ export const useSubjectsStore = create<SubjectsState>((set, get) => ({
       const timeMatch = extra.note.match(/(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})/);
       const syntheticSlot: ClassSlot = {
         id: -extra.id,
+        clientId: extra.clientId,
         subjectId: subject.id,
+        subjectClientId: subject.clientId,
         weekday: weekday as ClassSlot['weekday'],
         startTime: timeMatch?.[1] ?? '00:00',
         endTime: timeMatch?.[2] ?? '00:00',
+        updatedAt: extra.updatedAt,
+        deletedAt: extra.deletedAt,
       };
       scheduledItems.push({
         slot: syntheticSlot,

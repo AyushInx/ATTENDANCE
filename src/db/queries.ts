@@ -1,7 +1,3 @@
-/**
- * Database query helpers.
- */
-
 import { eq, and, desc, asc, gte, lte, isNull } from 'drizzle-orm';
 import { getDb, getSqlite } from './index';
 import { subjects, classSlots, attendanceRecords, holidays } from './schema';
@@ -14,9 +10,42 @@ import type {
   AttendanceRecordRow,
   HolidayRow,
 } from './schema';
+import {
+  backfillSnapshotToV2,
+  type LegacyAttendanceRecordInput,
+  type LegacyClassSlotInput,
+  type LegacyHolidayInput,
+  type LegacySubjectInput,
+} from './migration';
 import { getDateRange } from '../utils/date';
+import { generateUuid } from '../utils/uuid';
 
-// ── Subjects ───────────────────────────────────────────────
+export type CreateSubjectInput = Omit<SubjectInsert, 'clientId' | 'updatedAt' | 'deletedAt'> & {
+  clientId?: string;
+  updatedAt?: number;
+  deletedAt?: number | null;
+};
+
+export type CreateSlotInput = Omit<
+  ClassSlotInsert,
+  'clientId' | 'subjectClientId' | 'updatedAt' | 'deletedAt'
+> & {
+  clientId?: string;
+  subjectClientId?: string;
+  updatedAt?: number;
+  deletedAt?: number | null;
+};
+
+export type UpsertRecordInput = Omit<
+  AttendanceRecordInsert,
+  'clientId' | 'subjectClientId' | 'slotClientId' | 'updatedAt' | 'deletedAt'
+> & {
+  clientId?: string;
+  subjectClientId?: string;
+  slotClientId?: string | null;
+  updatedAt?: number;
+  deletedAt?: number | null;
+};
 
 export function getAllSubjects(includeArchived = false): SubjectRow[] {
   const db = getDb();
@@ -36,9 +65,19 @@ export function getSubjectById(id: number): SubjectRow | undefined {
   return db.select().from(subjects).where(eq(subjects.id, id)).get();
 }
 
-export function insertSubject(data: SubjectInsert): SubjectRow {
+export function insertSubject(data: CreateSubjectInput): SubjectRow {
   const db = getDb();
-  return db.insert(subjects).values(data).returning().get();
+  const now = data.updatedAt ?? Date.now();
+  return db
+    .insert(subjects)
+    .values({
+      ...data,
+      clientId: data.clientId ?? generateUuid(),
+      updatedAt: now,
+      deletedAt: data.deletedAt ?? null,
+    })
+    .returning()
+    .get();
 }
 
 export function updateSubject(
@@ -48,7 +87,10 @@ export function updateSubject(
   const db = getDb();
   return db
     .update(subjects)
-    .set(data)
+    .set({
+      ...data,
+      updatedAt: data.updatedAt ?? Date.now(),
+    })
     .where(eq(subjects.id, id))
     .returning()
     .get();
@@ -61,20 +103,27 @@ export function deleteSubject(id: number): void {
 
 export function archiveSubject(id: number): void {
   const db = getDb();
-  db.update(subjects).set({ archived: true }).where(eq(subjects.id, id)).run();
+  db.update(subjects)
+    .set({ archived: true, updatedAt: Date.now() })
+    .where(eq(subjects.id, id))
+    .run();
 }
 
 export function unarchiveSubject(id: number): void {
   const db = getDb();
-  db.update(subjects).set({ archived: false }).where(eq(subjects.id, id)).run();
+  db.update(subjects)
+    .set({ archived: false, updatedAt: Date.now() })
+    .where(eq(subjects.id, id))
+    .run();
 }
 
 export function archiveAllSubjects(): void {
   const db = getDb();
-  db.update(subjects).set({ archived: true }).where(eq(subjects.archived, false)).run();
+  db.update(subjects)
+    .set({ archived: true, updatedAt: Date.now() })
+    .where(eq(subjects.archived, false))
+    .run();
 }
-
-// ── Class Slots ────────────────────────────────────────────
 
 export function getSlotsForSubject(subjectId: number): ClassSlotRow[] {
   const db = getDb();
@@ -105,9 +154,28 @@ export function getSlotsForWeekday(weekday: number): ClassSlotRow[] {
     .all();
 }
 
-export function insertSlot(data: ClassSlotInsert): ClassSlotRow {
+export function insertSlot(data: CreateSlotInput): ClassSlotRow {
   const db = getDb();
-  return db.insert(classSlots).values(data).returning().get();
+  const subjectRow = db
+    .select()
+    .from(subjects)
+    .where(eq(subjects.id, data.subjectId))
+    .get();
+  const subjectClientId = data.subjectClientId ?? subjectRow?.clientId;
+  if (!subjectClientId) {
+    throw new Error(`Subject ${data.subjectId} not found`);
+  }
+  return db
+    .insert(classSlots)
+    .values({
+      ...data,
+      clientId: data.clientId ?? generateUuid(),
+      subjectClientId,
+      updatedAt: data.updatedAt ?? Date.now(),
+      deletedAt: data.deletedAt ?? null,
+    })
+    .returning()
+    .get();
 }
 
 export function deleteSlot(id: number): void {
@@ -119,8 +187,6 @@ export function deleteSlotsForSubject(subjectId: number): void {
   const db = getDb();
   db.delete(classSlots).where(eq(classSlots.subjectId, subjectId)).run();
 }
-
-// ── Attendance Records ─────────────────────────────────────
 
 export function getRecordsForSubject(subjectId: number): AttendanceRecordRow[] {
   const db = getDb();
@@ -176,11 +242,10 @@ export function getRecordsInRange(
     .all();
 }
 
-export function upsertRecord(
-  data: AttendanceRecordInsert
-): AttendanceRecordRow {
+export function upsertRecord(data: UpsertRecordInput): AttendanceRecordRow {
   const db = getDb();
   const noteValue = data.note ?? '';
+  const now = data.updatedAt ?? Date.now();
   const existing = data.slotId
     ? db
         .select()
@@ -208,12 +273,50 @@ export function upsertRecord(
   if (existing) {
     return db
       .update(attendanceRecords)
-      .set({ status: data.status, note: data.note ?? existing.note ?? '' })
+      .set({
+        status: data.status,
+        note: data.note ?? existing.note ?? '',
+        updatedAt: now,
+        deletedAt: null,
+      })
       .where(eq(attendanceRecords.id, existing.id))
       .returning()
       .get();
   }
-  return db.insert(attendanceRecords).values(data).returning().get();
+
+  const subjectRow = db
+    .select()
+    .from(subjects)
+    .where(eq(subjects.id, data.subjectId))
+    .get();
+  const subjectClientId = data.subjectClientId ?? subjectRow?.clientId;
+  if (!subjectClientId) {
+    throw new Error(`Subject ${data.subjectId} not found`);
+  }
+
+  let slotClientId: string | null = data.slotClientId ?? null;
+  if (!slotClientId && data.slotId !== null && data.slotId !== undefined) {
+    const slotRow = db
+      .select()
+      .from(classSlots)
+      .where(eq(classSlots.id, data.slotId))
+      .get();
+    slotClientId = slotRow?.clientId ?? null;
+  }
+
+  return db
+    .insert(attendanceRecords)
+    .values({
+      ...data,
+      clientId: data.clientId ?? generateUuid(),
+      subjectClientId,
+      slotClientId,
+      note: noteValue,
+      updatedAt: now,
+      deletedAt: data.deletedAt ?? null,
+    })
+    .returning()
+    .get();
 }
 
 export function updateRecordById(
@@ -222,7 +325,10 @@ export function updateRecordById(
   note?: string
 ): AttendanceRecordRow | undefined {
   const db = getDb();
-  const patch: Partial<AttendanceRecordInsert> = { status };
+  const patch: Partial<AttendanceRecordInsert> = {
+    status,
+    updatedAt: Date.now(),
+  };
   if (note !== undefined) {
     patch.note = note;
   }
@@ -262,8 +368,6 @@ export function getAttendanceCounts(
   return { present, absent, noClass };
 }
 
-// ── Holidays ───────────────────────────────────────────────
-
 export function getAllHolidays(): HolidayRow[] {
   const db = getDb();
   return db.select().from(holidays).orderBy(desc(holidays.date)).all();
@@ -276,7 +380,17 @@ export function getHolidayForDate(date: string): HolidayRow | undefined {
 
 export function insertHoliday(date: string, reason: string): HolidayRow {
   const db = getDb();
-  return db.insert(holidays).values({ date, reason }).returning().get();
+  return db
+    .insert(holidays)
+    .values({
+      clientId: generateUuid(),
+      date,
+      reason,
+      updatedAt: Date.now(),
+      deletedAt: null,
+    })
+    .returning()
+    .get();
 }
 
 export function deleteHoliday(id: number): void {
@@ -291,6 +405,7 @@ export function markDateRangeAsHoliday(
 ): void {
   const db = getDb();
   const dates = getDateRange(start, end);
+  const now = Date.now();
 
   for (const dateStr of dates) {
     const existing = db
@@ -299,31 +414,37 @@ export function markDateRangeAsHoliday(
       .where(eq(holidays.date, dateStr))
       .get();
     if (!existing) {
-      db.insert(holidays).values({ date: dateStr, reason }).run();
+      db.insert(holidays)
+        .values({
+          clientId: generateUuid(),
+          date: dateStr,
+          reason,
+          updatedAt: now,
+          deletedAt: null,
+        })
+        .run();
     } else if (reason && existing.reason !== reason) {
       db.update(holidays)
-        .set({ reason })
+        .set({ reason, updatedAt: now })
         .where(eq(holidays.id, existing.id))
         .run();
     }
   }
 }
 
-// ── Backup & Restore ──────────────────────────────────────
-
 export interface DatabaseBackupPayload {
   version: number;
   exportedAt: string;
-  subjects: SubjectRow[];
-  classSlots: ClassSlotRow[];
-  attendanceRecords: AttendanceRecordRow[];
-  holidays: HolidayRow[];
+  subjects: LegacySubjectInput[];
+  classSlots: LegacyClassSlotInput[];
+  attendanceRecords: LegacyAttendanceRecordInput[];
+  holidays: LegacyHolidayInput[];
 }
 
 export function exportAllData(): DatabaseBackupPayload {
   const db = getDb();
   return {
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     subjects: db.select().from(subjects).all(),
     classSlots: db.select().from(classSlots).all(),
@@ -335,6 +456,7 @@ export function exportAllData(): DatabaseBackupPayload {
 export function restoreAllData(payload: DatabaseBackupPayload): void {
   const sqlite = getSqlite();
   const db = getDb();
+  const normalized = backfillSnapshotToV2(payload);
 
   sqlite.withTransactionSync(() => {
     db.delete(attendanceRecords).run();
@@ -342,60 +464,20 @@ export function restoreAllData(payload: DatabaseBackupPayload): void {
     db.delete(subjects).run();
     db.delete(holidays).run();
 
-    for (const s of payload.subjects) {
-      db.insert(subjects)
-        .values({
-          id: s.id,
-          name: s.name,
-          color: s.color,
-          colorTint: s.colorTint,
-          teacher: s.teacher,
-          room: s.room,
-          target: s.target,
-          type: s.type,
-          initialPresent: s.initialPresent,
-          initialAbsent: s.initialAbsent,
-          startDate: s.startDate,
-          archived: s.archived,
-          createdAt: s.createdAt,
-        })
-        .run();
+    for (const s of normalized.subjects) {
+      db.insert(subjects).values(s).run();
     }
 
-    for (const slot of payload.classSlots) {
-      db.insert(classSlots)
-        .values({
-          id: slot.id,
-          subjectId: slot.subjectId,
-          weekday: slot.weekday,
-          startTime: slot.startTime,
-          endTime: slot.endTime,
-        })
-        .run();
+    for (const slot of normalized.classSlots) {
+      db.insert(classSlots).values(slot).run();
     }
 
-    for (const rec of payload.attendanceRecords) {
-      db.insert(attendanceRecords)
-        .values({
-          id: rec.id,
-          slotId: rec.slotId,
-          subjectId: rec.subjectId,
-          date: rec.date,
-          status: rec.status,
-          isExtra: rec.isExtra,
-          note: rec.note,
-        })
-        .run();
+    for (const rec of normalized.attendanceRecords) {
+      db.insert(attendanceRecords).values(rec).run();
     }
 
-    for (const h of payload.holidays) {
-      db.insert(holidays)
-        .values({
-          id: h.id,
-          date: h.date,
-          reason: h.reason,
-        })
-        .run();
+    for (const h of normalized.holidays) {
+      db.insert(holidays).values(h).run();
     }
   });
 }
