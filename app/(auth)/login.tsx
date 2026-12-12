@@ -21,10 +21,19 @@ import { loginSchema, type LoginFormData } from '../../src/utils/validation';
 import { Input } from '../../src/components/ui/Input';
 import { PrimaryButton } from '../../src/components/ui/Button';
 import { DecorativeBlob } from '../../src/components/decorative/Blob';
+import { AccountSwitchGuard } from '../../src/components/AccountSwitchGuard';
 
 export default function LoginScreen() {
   const router = useRouter();
-  const { login, isLoading, error, clearError } = useAuthStore();
+  const {
+    login,
+    isLoading,
+    error,
+    clearError,
+    pendingAccountSwitch,
+    confirmAccountSwitch,
+    cancelAccountSwitch,
+  } = useAuthStore();
 
   useEffect(() => {
     clearError();
@@ -96,6 +105,21 @@ export default function LoginScreen() {
               <View style={styles.errorBanner} accessibilityLiveRegion="polite">
                 <Text style={styles.errorBannerText}>{error}</Text>
               </View>
+            ) : null}
+
+            {pendingAccountSwitch ? (
+              <AccountSwitchGuard
+                pending={pendingAccountSwitch}
+                loading={isLoading}
+                onCancel={cancelAccountSwitch}
+                onDiscardAndSwitch={async () => {
+                  const switched = await confirmAccountSwitch();
+                  if (switched) {
+                    await syncOnSessionStart().catch(() => {});
+                    router.replace('/(tabs)');
+                  }
+                }}
+              />
             ) : null}
 
             <Controller

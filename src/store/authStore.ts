@@ -8,7 +8,11 @@ import * as SecureStore from 'expo-secure-store';
 import type { User } from '../types';
 import { API_BASE_URL } from '../config/api';
 import { clearAllData } from '../db/queries';
-import { clearSyncMetadata, useSyncStore } from '../services/cloudSync';
+import {
+  clearSyncMetadata,
+  initializeSyncState,
+  useSyncStore,
+} from '../services/cloudSync';
 import { useSubjectsStore } from './subjectsStore';
 
 const TOKEN_KEY = 'auth_token';
@@ -42,12 +46,19 @@ async function deleteStoredItem(key: string): Promise<void> {
   await SecureStore.deleteItemAsync(key);
 }
 
+export interface PendingAccountSwitch {
+  nextUser: User;
+  prevEmail: string;
+  pendingCount: number;
+}
+
 interface AuthState {
   user: User | null;
   token: string | null;
   isLoading: boolean;
   isInitialized: boolean;
   error: string | null;
+  pendingAccountSwitch: PendingAccountSwitch | null;
 
   initialize: () => Promise<void>;
   login: (email: string, password: string, apiUrl?: string) => Promise<boolean>;
@@ -57,6 +68,8 @@ interface AuthState {
     password: string,
     apiUrl?: string
   ) => Promise<boolean>;
+  confirmAccountSwitch: () => Promise<boolean>;
+  cancelAccountSwitch: () => void;
   forgotPassword: (email: string, apiUrl?: string) => Promise<boolean>;
   verifyOtp: (email: string, otp: string, apiUrl?: string) => Promise<boolean>;
   resetPassword: (
@@ -124,12 +137,62 @@ async function safeParseJson(res: Response): Promise<Record<string, unknown>> {
   }
 }
 
+async function resetLocalUserWorkspace(): Promise<void> {
+  clearAllData();
+  useSubjectsStore.getState().loadSubjects();
+  useSubjectsStore.getState().loadHolidays();
+  useSubjectsStore.setState({ lastUndo: null });
+  await clearSyncMetadata();
+}
+
+async function applyAuthenticatedUser(
+  rawUser: { id: string; name: string; email: string },
+  token: string,
+  currentUser: User | null,
+  set: (partial: Partial<AuthState>) => void
+): Promise<boolean> {
+  const user: User = {
+    id: rawUser.id,
+    name: rawUser.name,
+    email: rawUser.email,
+    token,
+  };
+  const prevUserStr = await getStoredItem(USER_KEY);
+  const prevUser = prevUserStr ? (JSON.parse(prevUserStr) as User) : currentUser;
+  const syncState = useSyncStore.getState().isInitialized
+    ? useSyncStore.getState()
+    : await initializeSyncState();
+
+  if (prevUser && prevUser.id !== rawUser.id) {
+    if (syncState.isDirty) {
+      set({
+        isLoading: false,
+        pendingAccountSwitch: {
+          nextUser: user,
+          prevEmail: prevUser.email,
+          pendingCount: syncState.pendingCount,
+        },
+      });
+      return false;
+    }
+    await resetLocalUserWorkspace();
+  }
+
+  await setStoredItem(TOKEN_KEY, token);
+  await setStoredItem(USER_KEY, JSON.stringify(user));
+  const { isDirty } = useSyncStore.getState();
+  useSyncStore.getState().setSyncState({ status: isDirty ? 'offline' : 'synced' });
+  set({ user, token, isLoading: false, pendingAccountSwitch: null });
+  return true;
+}
+
 export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   token: null,
   isLoading: false,
   isInitialized: false,
   error: null,
+  pendingAccountSwitch: null,
 
   initialize: async () => {
     try {
@@ -151,7 +214,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   login: async (email, password, apiUrl = API_BASE_URL) => {
-    set({ isLoading: true, error: null });
+    set({ isLoading: true, error: null, pendingAccountSwitch: null });
     try {
       const base = (apiUrl || API_BASE_URL).replace(/\/+$/, '');
       const res = await fetch(`${base}/api/auth/login`, {
@@ -168,27 +231,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
       const rawUser = data.user as { id: string; name: string; email: string };
       const token = String(data.token ?? '');
-      const prevUserStr = await getStoredItem(USER_KEY);
-      const prevUser = prevUserStr ? (JSON.parse(prevUserStr) as User) : get().user;
-      if (prevUser && prevUser.id !== rawUser.id) {
-        clearAllData();
-        useSubjectsStore.getState().loadSubjects();
-        useSubjectsStore.getState().loadHolidays();
-        useSubjectsStore.setState({ lastUndo: null });
-        await clearSyncMetadata();
-      }
-      const user: User = {
-        id: rawUser.id,
-        name: rawUser.name,
-        email: rawUser.email,
-        token,
-      };
-      await setStoredItem(TOKEN_KEY, token);
-      await setStoredItem(USER_KEY, JSON.stringify(user));
-      const { isDirty } = useSyncStore.getState();
-      useSyncStore.getState().setSyncState({ status: isDirty ? 'offline' : 'synced' });
-      set({ user, token, isLoading: false });
-      return true;
+      return await applyAuthenticatedUser(rawUser, token, get().user, set);
     } catch (e: unknown) {
       set({
         isLoading: false,
@@ -199,7 +242,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   signup: async (name, email, password, apiUrl = API_BASE_URL) => {
-    set({ isLoading: true, error: null });
+    set({ isLoading: true, error: null, pendingAccountSwitch: null });
     try {
       const base = (apiUrl || API_BASE_URL).replace(/\/+$/, '');
       const res = await fetch(`${base}/api/auth/signup`, {
@@ -220,27 +263,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
       const rawUser = data.user as { id: string; name: string; email: string };
       const token = String(data.token ?? '');
-      const prevUserStr = await getStoredItem(USER_KEY);
-      const prevUser = prevUserStr ? (JSON.parse(prevUserStr) as User) : get().user;
-      if (prevUser && prevUser.id !== rawUser.id) {
-        clearAllData();
-        useSubjectsStore.getState().loadSubjects();
-        useSubjectsStore.getState().loadHolidays();
-        useSubjectsStore.setState({ lastUndo: null });
-        await clearSyncMetadata();
-      }
-      const user: User = {
-        id: rawUser.id,
-        name: rawUser.name,
-        email: rawUser.email,
-        token,
-      };
-      await setStoredItem(TOKEN_KEY, token);
-      await setStoredItem(USER_KEY, JSON.stringify(user));
-      const { isDirty } = useSyncStore.getState();
-      useSyncStore.getState().setSyncState({ status: isDirty ? 'offline' : 'synced' });
-      set({ user, token, isLoading: false });
-      return true;
+      return await applyAuthenticatedUser(rawUser, token, get().user, set);
     } catch (e: unknown) {
       set({
         isLoading: false,
@@ -248,6 +271,27 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       });
       return false;
     }
+  },
+
+  confirmAccountSwitch: async () => {
+    const pending = get().pendingAccountSwitch;
+    if (!pending) return false;
+    set({ isLoading: true, error: null });
+    await resetLocalUserWorkspace();
+
+    await setStoredItem(TOKEN_KEY, pending.nextUser.token);
+    await setStoredItem(USER_KEY, JSON.stringify(pending.nextUser));
+    set({
+      user: pending.nextUser,
+      token: pending.nextUser.token,
+      pendingAccountSwitch: null,
+      isLoading: false,
+    });
+    return true;
+  },
+
+  cancelAccountSwitch: () => {
+    set({ pendingAccountSwitch: null });
   },
 
   forgotPassword: async (email, apiUrl = API_BASE_URL) => {
@@ -417,12 +461,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   logout: async () => {
     await deleteStoredItem(TOKEN_KEY);
     await deleteStoredItem(USER_KEY);
-    clearAllData();
-    useSubjectsStore.getState().loadSubjects();
-    useSubjectsStore.getState().loadHolidays();
-    useSubjectsStore.setState({ lastUndo: null });
-    await clearSyncMetadata();
-    set({ user: null, token: null });
+    await resetLocalUserWorkspace();
+    set({ user: null, token: null, pendingAccountSwitch: null });
   },
 
   clearError: () => set({ error: null }),

@@ -44,6 +44,7 @@ export const useSyncStore = create<SyncStoreState>((set) => ({
 }));
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+let debounceWaiters: ((res: SyncResult) => void)[] = [];
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let inFlightSync: Promise<SyncResult> | null = null;
 let inFlightPull: Promise<SyncResult> | null = null;
@@ -145,6 +146,13 @@ export async function clearSyncMetadata(): Promise<void> {
     clearTimeout(debounceTimer);
     debounceTimer = null;
   }
+  if (debounceWaiters.length > 0) {
+    const waiters = debounceWaiters;
+    debounceWaiters = [];
+    for (const resolve of waiters) {
+      resolve({ ok: false, status: 0 });
+    }
+  }
   if (retryTimer) {
     clearTimeout(retryTimer);
     retryTimer = null;
@@ -167,11 +175,20 @@ export async function clearSyncMetadata(): Promise<void> {
   ]).catch(() => {});
 }
 
-async function persistCleanState(newVersion?: number): Promise<void> {
+async function persistCleanState(
+  expectedEpoch: number,
+  newVersion?: number
+): Promise<boolean> {
   const version =
     typeof newVersion === 'number' && Number.isFinite(newVersion)
       ? newVersion
       : useSyncStore.getState().serverVersion;
+
+  if (mutationEpoch !== expectedEpoch) {
+    useSyncStore.getState().setSyncState({ serverVersion: version });
+    await writeStorageItem(SYNC_VERSION_KEY, String(version)).catch(() => {});
+    return false;
+  }
 
   useSyncStore.getState().setSyncState({
     status: 'synced',
@@ -185,12 +202,32 @@ async function persistCleanState(newVersion?: number): Promise<void> {
     writeStorageItem(SYNC_PENDING_COUNT_KEY, '0'),
     writeStorageItem(SYNC_VERSION_KEY, String(version)),
   ]).catch(() => {});
+
+  if (mutationEpoch !== expectedEpoch) {
+    await Promise.all([
+      writeStorageItem(SYNC_DIRTY_KEY, '1'),
+      writeStorageItem(
+        SYNC_PENDING_COUNT_KEY,
+        String(Math.max(1, useSyncStore.getState().pendingCount))
+      ),
+    ]).catch(() => {});
+    return false;
+  }
+
+  return true;
 }
 
 function clearTimers(): void {
   if (debounceTimer) {
     clearTimeout(debounceTimer);
     debounceTimer = null;
+  }
+  if (debounceWaiters.length > 0) {
+    const waiters = debounceWaiters;
+    debounceWaiters = [];
+    for (const resolve of waiters) {
+      resolve({ ok: false, status: 0 });
+    }
   }
   if (retryTimer) {
     clearTimeout(retryTimer);
@@ -267,6 +304,11 @@ export async function pullCloudData(options?: {
       }
 
       if (data.payload && Array.isArray(data.payload.subjects)) {
+        if (useSyncStore.getState().isDirty || mutationEpoch !== startEpoch) {
+          useSyncStore.getState().setSyncState({ serverVersion });
+          await writeStorageItem(SYNC_VERSION_KEY, String(serverVersion)).catch(() => {});
+          return { ok: true, status: res.status };
+        }
         restoreAllData(data.payload);
         useSubjectsStore.getState().loadSubjects();
         useSubjectsStore.getState().loadHolidays();
@@ -274,7 +316,7 @@ export async function pullCloudData(options?: {
       }
 
       lastPullAt = Date.now();
-      await persistCleanState(serverVersion);
+      await persistCleanState(startEpoch, serverVersion);
       return { ok: true, status: res.status };
     } catch (err) {
       console.warn('Pull cloud data failed (working offline):', err);
@@ -397,9 +439,12 @@ function mergeBackupPayloads(
 }
 
 export async function pushCloudData(conflictAttempt = 0): Promise<SyncResult> {
-  const { user, token } = useAuthStore.getState();
+  const { user, token, pendingAccountSwitch } = useAuthStore.getState();
   if (!user || !token) {
     return { ok: false, status: 401 };
+  }
+  if (pendingAccountSwitch) {
+    return { ok: false, status: 409 };
   }
 
   const pushEpoch = mutationEpoch;
@@ -438,14 +483,14 @@ export async function pushCloudData(conflictAttempt = 0): Promise<SyncResult> {
       await writeStorageItem(SYNC_VERSION_KEY, String(serverVersion)).catch(() => {});
 
       const serverPayload = conflictData.payload;
-      if (!useSyncStore.getState().isDirty) {
+      if (!useSyncStore.getState().isDirty && mutationEpoch === pushEpoch) {
         if (serverPayload && Array.isArray(serverPayload.subjects)) {
           restoreAllData(serverPayload);
           useSubjectsStore.getState().loadSubjects();
           useSubjectsStore.getState().loadHolidays();
           await useSubjectsStore.getState().resyncNotifications();
         }
-        await persistCleanState(serverVersion);
+        await persistCleanState(pushEpoch, serverVersion);
         return { ok: true, status: 200 };
       }
 
@@ -477,12 +522,9 @@ export async function pushCloudData(conflictAttempt = 0): Promise<SyncResult> {
 
     retryAttempt = 0;
 
-    if (mutationEpoch === pushEpoch) {
-      await persistCleanState(nextVersion);
-    } else {
+    const cleaned = await persistCleanState(pushEpoch, nextVersion);
+    if (!cleaned) {
       pendingRerun = true;
-      useSyncStore.getState().setSyncState({ serverVersion: nextVersion });
-      await writeStorageItem(SYNC_VERSION_KEY, String(nextVersion)).catch(() => {});
     }
 
     return { ok: true, status: res.status };
@@ -532,8 +574,23 @@ export function syncNow(options?: { immediate?: boolean }): Promise<SyncResult> 
   }
 
   if (options?.immediate) {
-    clearTimers();
-    return runSingleFlightPush();
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    const waiters = debounceWaiters;
+    debounceWaiters = [];
+    const p = runSingleFlightPush();
+    if (waiters.length > 0) {
+      p.then((res) => {
+        for (const resolve of waiters) resolve(res);
+      });
+    }
+    return p;
   }
 
   if (inFlightSync) {
@@ -546,9 +603,14 @@ export function syncNow(options?: { immediate?: boolean }): Promise<SyncResult> 
   }
 
   return new Promise<SyncResult>((resolve) => {
+    debounceWaiters.push(resolve);
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
-      runSingleFlightPush().then(resolve);
+      const waiters = debounceWaiters;
+      debounceWaiters = [];
+      runSingleFlightPush().then((res) => {
+        for (const w of waiters) w(res);
+      });
     }, DEBOUNCE_MS);
   });
 }

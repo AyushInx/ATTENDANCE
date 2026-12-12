@@ -88,6 +88,7 @@ On an Android emulator, set the auth server URL (in Login -> auth server setting
 | Variable | Description |
 |----------|-------------|
 | `DATABASE_URL` | PostgreSQL connection string — for serverless (Vercel + Supabase), use the transaction pooler on port `6543` with `?pgbouncer=true&connection_limit=1` (e.g. `postgresql://postgres.<ref>:<password>@aws-1-<region>.pooler.supabase.com:6543/postgres?pgbouncer=true&connection_limit=1`) |
+| `DIRECT_URL` | Direct non-pooled PostgreSQL connection string on port `5432` used by Prisma CLI migrations (`db.<ref>.supabase.co:5432`) |
 | `JWT_SECRET` | Secret key used to sign JWT tokens |
 | `JWT_EXPIRES_IN` | Token expiration duration (default: `30d`) |
 | `SMTP_HOST` | SMTP host for Nodemailer (e.g. `smtp.gmail.com`) |
