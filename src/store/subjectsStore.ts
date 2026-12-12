@@ -17,7 +17,7 @@ import { calcPercentage } from '../utils/percentage';
 import { toDateString } from '../utils/date';
 import { syncScheduledNotifications } from '../utils/notifications';
 import { useSettingsStore } from './settingsStore';
-import { markLocalDirty, syncNow } from '../services/cloudSync';
+import { syncNow, syncOutboxChanged } from '../services/cloudSync';
 
 interface UndoAction {
   type: 'attendance';
@@ -128,7 +128,7 @@ function enrichSubject(sub: SubjectRow): SubjectWithStats {
 }
 
 function scheduleDeferredPush() {
-  markLocalDirty().catch(() => {});
+  syncOutboxChanged();
   syncNow().catch(() => {});
 }
 

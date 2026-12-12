@@ -3,7 +3,12 @@ import { Platform } from 'react-native';
 import { create } from 'zustand';
 import { API_BASE_URL } from '../config/api';
 import {
+  clearOutbox,
+  enqueueAllActiveToOutbox,
   exportAllData,
+  getOutboxCount,
+  getOutboxItems,
+  removeOutboxOpsByIds,
   restoreAllData,
   type DatabaseBackupPayload,
 } from '../db/queries';
@@ -26,8 +31,8 @@ interface SyncStoreState {
   setSyncState: (patch: Partial<SyncStoreState>) => void;
 }
 
-const SYNC_DIRTY_KEY = 'sync_dirty_flag_v1';
-const SYNC_PENDING_COUNT_KEY = 'sync_pending_count_v1';
+const LEGACY_SYNC_DIRTY_KEY = 'sync_dirty_flag_v1';
+const LEGACY_SYNC_PENDING_COUNT_KEY = 'sync_pending_count_v1';
 const SYNC_VERSION_KEY = 'sync_server_version_v1';
 
 const DEBOUNCE_MS = 600;
@@ -50,7 +55,6 @@ let inFlightSync: Promise<SyncResult> | null = null;
 let inFlightPull: Promise<SyncResult> | null = null;
 let pendingRerun = false;
 let retryAttempt = 0;
-let mutationEpoch = 0;
 let lastPullAt = 0;
 
 const REFRESH_THROTTLE_MS = 3000;
@@ -84,26 +88,63 @@ async function removeStorageItem(key: string): Promise<void> {
   await AsyncStorage.removeItem(key);
 }
 
+export function refreshOutboxState(): { isDirty: boolean; pendingCount: number } {
+  let pendingCount = 0;
+  try {
+    pendingCount = getOutboxCount();
+  } catch {
+    pendingCount = 0;
+  }
+  const isDirty = pendingCount > 0;
+  const prevStatus = useSyncStore.getState().status;
+  useSyncStore.getState().setSyncState({
+    isDirty,
+    pendingCount,
+    status: isDirty
+      ? prevStatus === 'authExpired'
+        ? 'authExpired'
+        : prevStatus === 'syncing'
+          ? 'syncing'
+          : 'offline'
+      : prevStatus === 'authExpired'
+        ? 'authExpired'
+        : 'synced',
+  });
+  return { isDirty, pendingCount };
+}
+
+export function syncOutboxChanged(): void {
+  refreshOutboxState();
+}
+
 export async function initializeSyncState(): Promise<{
   isDirty: boolean;
   pendingCount: number;
   serverVersion: number;
 }> {
   try {
-    const [dirtyRaw, countRaw, versionRaw] = await Promise.all([
-      readStorageItem(SYNC_DIRTY_KEY),
-      readStorageItem(SYNC_PENDING_COUNT_KEY),
+    const [legacyDirtyRaw, versionRaw] = await Promise.all([
+      readStorageItem(LEGACY_SYNC_DIRTY_KEY),
       readStorageItem(SYNC_VERSION_KEY),
     ]);
-    const isDirty = dirtyRaw === '1';
-    const parsedCount = Number(countRaw);
-    const pendingCount = isDirty
-      ? Number.isFinite(parsedCount) && parsedCount > 0
-        ? parsedCount
-        : 1
-      : 0;
+
+    let pendingCount = getOutboxCount();
+    if (pendingCount === 0 && legacyDirtyRaw === '1') {
+      enqueueAllActiveToOutbox();
+      pendingCount = getOutboxCount();
+    }
+
+    if (legacyDirtyRaw !== null) {
+      await Promise.all([
+        removeStorageItem(LEGACY_SYNC_DIRTY_KEY),
+        removeStorageItem(LEGACY_SYNC_PENDING_COUNT_KEY),
+      ]).catch(() => {});
+    }
+
+    const isDirty = pendingCount > 0;
     const parsedVersion = Number(versionRaw);
-    const serverVersion = Number.isFinite(parsedVersion) && parsedVersion >= 0 ? parsedVersion : 0;
+    const serverVersion =
+      Number.isFinite(parsedVersion) && parsedVersion >= 0 ? parsedVersion : 0;
 
     useSyncStore.getState().setSyncState({
       isDirty,
@@ -117,28 +158,6 @@ export async function initializeSyncState(): Promise<{
     useSyncStore.getState().setSyncState({ isInitialized: true });
     return { isDirty: false, pendingCount: 0, serverVersion: 0 };
   }
-}
-
-export function getMutationEpoch(): number {
-  return mutationEpoch;
-}
-
-export function markLocalDirty(): Promise<void> {
-  mutationEpoch += 1;
-  const nextCount = useSyncStore.getState().pendingCount + 1;
-  const prevStatus = useSyncStore.getState().status;
-  useSyncStore.getState().setSyncState({
-    isDirty: true,
-    pendingCount: nextCount,
-    status: prevStatus === 'authExpired' ? 'authExpired' : prevStatus,
-  });
-
-  return Promise.all([
-    writeStorageItem(SYNC_DIRTY_KEY, '1'),
-    writeStorageItem(SYNC_PENDING_COUNT_KEY, String(nextCount)),
-  ])
-    .then(() => undefined)
-    .catch(() => {});
 }
 
 export async function clearSyncMetadata(): Promise<void> {
@@ -159,7 +178,11 @@ export async function clearSyncMetadata(): Promise<void> {
   }
   pendingRerun = false;
   retryAttempt = 0;
-  mutationEpoch += 1;
+
+  try {
+    clearOutbox();
+  } catch {
+  }
 
   useSyncStore.getState().setSyncState({
     status: 'synced',
@@ -169,52 +192,15 @@ export async function clearSyncMetadata(): Promise<void> {
   });
 
   await Promise.all([
-    removeStorageItem(SYNC_DIRTY_KEY),
-    removeStorageItem(SYNC_PENDING_COUNT_KEY),
+    removeStorageItem(LEGACY_SYNC_DIRTY_KEY),
+    removeStorageItem(LEGACY_SYNC_PENDING_COUNT_KEY),
     removeStorageItem(SYNC_VERSION_KEY),
-  ]).catch(() => {});
+  ]).catch(() => { });
 }
 
-async function persistCleanState(
-  expectedEpoch: number,
-  newVersion?: number
-): Promise<boolean> {
-  const version =
-    typeof newVersion === 'number' && Number.isFinite(newVersion)
-      ? newVersion
-      : useSyncStore.getState().serverVersion;
-
-  if (mutationEpoch !== expectedEpoch) {
-    useSyncStore.getState().setSyncState({ serverVersion: version });
-    await writeStorageItem(SYNC_VERSION_KEY, String(version)).catch(() => {});
-    return false;
-  }
-
-  useSyncStore.getState().setSyncState({
-    status: 'synced',
-    isDirty: false,
-    pendingCount: 0,
-    serverVersion: version,
-  });
-
-  await Promise.all([
-    writeStorageItem(SYNC_DIRTY_KEY, '0'),
-    writeStorageItem(SYNC_PENDING_COUNT_KEY, '0'),
-    writeStorageItem(SYNC_VERSION_KEY, String(version)),
-  ]).catch(() => {});
-
-  if (mutationEpoch !== expectedEpoch) {
-    await Promise.all([
-      writeStorageItem(SYNC_DIRTY_KEY, '1'),
-      writeStorageItem(
-        SYNC_PENDING_COUNT_KEY,
-        String(Math.max(1, useSyncStore.getState().pendingCount))
-      ),
-    ]).catch(() => {});
-    return false;
-  }
-
-  return true;
+async function persistServerVersion(version: number): Promise<void> {
+  useSyncStore.getState().setSyncState({ serverVersion: version });
+  await writeStorageItem(SYNC_VERSION_KEY, String(version)).catch(() => {});
 }
 
 function clearTimers(): void {
@@ -247,13 +233,11 @@ function scheduleRetry(): void {
 
   retryTimer = setTimeout(() => {
     retryTimer = null;
-    syncNow({ immediate: true }).catch(() => {});
+    syncNow({ immediate: true }).catch(() => { });
   }, delay);
 }
 
-export async function pullCloudData(options?: {
-  skipIfMutatedAfter?: number;
-}): Promise<SyncResult> {
+export async function pullCloudData(): Promise<SyncResult> {
   if (inFlightPull) {
     return inFlightPull;
   }
@@ -264,7 +248,11 @@ export async function pullCloudData(options?: {
       return { ok: false, status: 401 };
     }
 
-    const startEpoch = options?.skipIfMutatedAfter ?? mutationEpoch;
+    if (getOutboxCount() > 0) {
+      refreshOutboxState();
+      return { ok: true, status: 200 };
+    }
+
     useSyncStore.getState().setSyncState({ status: 'syncing' });
 
     try {
@@ -296,17 +284,16 @@ export async function pullCloudData(options?: {
           ? data.version
           : useSyncStore.getState().serverVersion;
 
-      // Never overwrite local data if dirty or a mutation happened while pull was in flight
-      if (useSyncStore.getState().isDirty || mutationEpoch !== startEpoch) {
-        useSyncStore.getState().setSyncState({ serverVersion });
-        await writeStorageItem(SYNC_VERSION_KEY, String(serverVersion)).catch(() => {});
+      if (getOutboxCount() > 0) {
+        await persistServerVersion(serverVersion);
+        refreshOutboxState();
         return { ok: true, status: res.status };
       }
 
       if (data.payload && Array.isArray(data.payload.subjects)) {
-        if (useSyncStore.getState().isDirty || mutationEpoch !== startEpoch) {
-          useSyncStore.getState().setSyncState({ serverVersion });
-          await writeStorageItem(SYNC_VERSION_KEY, String(serverVersion)).catch(() => {});
+        if (getOutboxCount() > 0) {
+          await persistServerVersion(serverVersion);
+          refreshOutboxState();
           return { ok: true, status: res.status };
         }
         restoreAllData(data.payload);
@@ -316,7 +303,8 @@ export async function pullCloudData(options?: {
       }
 
       lastPullAt = Date.now();
-      await persistCleanState(startEpoch, serverVersion);
+      await persistServerVersion(serverVersion);
+      refreshOutboxState();
       return { ok: true, status: res.status };
     } catch (err) {
       console.warn('Pull cloud data failed (working offline):', err);
@@ -429,7 +417,7 @@ function mergeBackupPayloads(
   }
 
   return {
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     subjects,
     classSlots,
@@ -447,7 +435,8 @@ export async function pushCloudData(conflictAttempt = 0): Promise<SyncResult> {
     return { ok: false, status: 409 };
   }
 
-  const pushEpoch = mutationEpoch;
+  const outboxSnapshot = getOutboxItems(500);
+  const ackCandidateOpIds = outboxSnapshot.map((item) => item.opId);
   useSyncStore.getState().setSyncState({ status: 'syncing' });
 
   try {
@@ -479,18 +468,17 @@ export async function pushCloudData(conflictAttempt = 0): Promise<SyncResult> {
           ? conflictData.version
           : useSyncStore.getState().serverVersion;
 
-      useSyncStore.getState().setSyncState({ serverVersion });
-      await writeStorageItem(SYNC_VERSION_KEY, String(serverVersion)).catch(() => {});
+      await persistServerVersion(serverVersion);
 
       const serverPayload = conflictData.payload;
-      if (!useSyncStore.getState().isDirty && mutationEpoch === pushEpoch) {
+      if (getOutboxCount() === 0) {
         if (serverPayload && Array.isArray(serverPayload.subjects)) {
           restoreAllData(serverPayload);
           useSubjectsStore.getState().loadSubjects();
           useSubjectsStore.getState().loadHolidays();
           await useSubjectsStore.getState().resyncNotifications();
         }
-        await persistCleanState(pushEpoch, serverVersion);
+        refreshOutboxState();
         return { ok: true, status: 200 };
       }
 
@@ -521,9 +509,10 @@ export async function pushCloudData(conflictAttempt = 0): Promise<SyncResult> {
         : baseVersion + 1;
 
     retryAttempt = 0;
-
-    const cleaned = await persistCleanState(pushEpoch, nextVersion);
-    if (!cleaned) {
+    removeOutboxOpsByIds(ackCandidateOpIds);
+    await persistServerVersion(nextVersion);
+    const { isDirty } = refreshOutboxState();
+    if (isDirty) {
       pendingRerun = true;
     }
 
@@ -558,7 +547,7 @@ async function runSingleFlightPush(): Promise<SyncResult> {
           }
           break;
         }
-      } while (pendingRerun);
+      } while (pendingRerun || getOutboxCount() > 0);
     } finally {
       inFlightSync = null;
     }
@@ -617,7 +606,7 @@ export function syncNow(options?: { immediate?: boolean }): Promise<SyncResult> 
 
 export async function syncOnSessionStart(): Promise<SyncResult> {
   const { isDirty } = useSyncStore.getState().isInitialized
-    ? useSyncStore.getState()
+    ? { isDirty: getOutboxCount() > 0 || useSyncStore.getState().isDirty }
     : await initializeSyncState();
 
   if (isDirty) {
@@ -627,7 +616,7 @@ export async function syncOnSessionStart(): Promise<SyncResult> {
     }
   }
 
-  return pullCloudData({ skipIfMutatedAfter: mutationEpoch });
+  return pullCloudData();
 }
 
 export async function refreshCloudIfOnline(options?: {
@@ -639,7 +628,8 @@ export async function refreshCloudIfOnline(options?: {
   }
 
   const now = Date.now();
-  if (!options?.force && !useSyncStore.getState().isDirty && now - lastPullAt < REFRESH_THROTTLE_MS) {
+  const hasOutbox = getOutboxCount() > 0;
+  if (!options?.force && !hasOutbox && now - lastPullAt < REFRESH_THROTTLE_MS) {
     return { ok: true, status: 200 };
   }
 

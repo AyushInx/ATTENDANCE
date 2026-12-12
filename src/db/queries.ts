@@ -1,14 +1,21 @@
-import { eq, and, desc, asc, gte, lte, isNull, isNotNull } from 'drizzle-orm';
+import { eq, and, desc, asc, gte, lte, isNull, isNotNull, inArray } from 'drizzle-orm';
 import { getDb, getSqlite } from './index';
-import { subjects, classSlots, attendanceRecords, holidays } from './schema';
-import type {
-  SubjectInsert,
-  ClassSlotInsert,
-  AttendanceRecordInsert,
-  SubjectRow,
-  ClassSlotRow,
-  AttendanceRecordRow,
-  HolidayRow,
+import {
+  subjects,
+  classSlots,
+  attendanceRecords,
+  holidays,
+  syncOutbox,
+  type SyncEntityType,
+  type SyncOpType,
+  type SyncOutboxItem,
+  type SubjectInsert,
+  type ClassSlotInsert,
+  type AttendanceRecordInsert,
+  type SubjectRow,
+  type ClassSlotRow,
+  type AttendanceRecordRow,
+  type HolidayRow,
 } from './schema';
 import {
   backfillSnapshotToV2,
@@ -49,6 +56,169 @@ export type UpsertRecordInput = Omit<
   deletedAt?: number | null;
 };
 
+function subjectToOutboxData(s: SubjectRow): Record<string, unknown> {
+  return {
+    clientId: s.clientId,
+    name: s.name,
+    color: s.color,
+    colorTint: s.colorTint,
+    teacher: s.teacher,
+    room: s.room,
+    target: s.target,
+    type: s.type,
+    initialPresent: s.initialPresent,
+    initialAbsent: s.initialAbsent,
+    startDate: s.startDate,
+    archived: Boolean(s.archived),
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+    deletedAt: s.deletedAt,
+  };
+}
+
+function slotToOutboxData(sl: ClassSlotRow): Record<string, unknown> {
+  return {
+    clientId: sl.clientId,
+    subjectClientId: sl.subjectClientId,
+    weekday: sl.weekday,
+    startTime: sl.startTime,
+    endTime: sl.endTime,
+    updatedAt: sl.updatedAt,
+    deletedAt: sl.deletedAt,
+  };
+}
+
+function recordToOutboxData(r: AttendanceRecordRow): Record<string, unknown> {
+  return {
+    clientId: r.clientId,
+    subjectClientId: r.subjectClientId,
+    slotClientId: r.slotClientId,
+    date: r.date,
+    status: r.status,
+    isExtra: Boolean(r.isExtra),
+    note: r.note,
+    updatedAt: r.updatedAt,
+    deletedAt: r.deletedAt,
+  };
+}
+
+function holidayToOutboxData(h: HolidayRow): Record<string, unknown> {
+  return {
+    clientId: h.clientId,
+    date: h.date,
+    reason: h.reason,
+    updatedAt: h.updatedAt,
+    deletedAt: h.deletedAt,
+  };
+}
+
+function enqueueOutboxOp(
+  entity: SyncEntityType,
+  clientId: string,
+  op: SyncOpType,
+  data: Record<string, unknown>,
+  updatedAt: number
+): void {
+  const db = getDb();
+  const existing = db
+    .select()
+    .from(syncOutbox)
+    .where(eq(syncOutbox.clientId, clientId))
+    .get();
+  const nextOpId = generateUuid();
+  const nextUpdatedAt = existing ? Math.max(existing.updatedAt, updatedAt) : updatedAt;
+  const serialized = JSON.stringify(data);
+
+  if (existing) {
+    db.delete(syncOutbox).where(eq(syncOutbox.clientId, clientId)).run();
+  }
+  db.insert(syncOutbox)
+    .values({
+      opId: nextOpId,
+      entity,
+      clientId,
+      op,
+      data: serialized,
+      updatedAt: nextUpdatedAt,
+    })
+    .run();
+}
+
+export function getOutboxItems(limit = 200): SyncOutboxItem[] {
+  const db = getDb();
+  const rows = db
+    .select()
+    .from(syncOutbox)
+    .orderBy(asc(syncOutbox.updatedAt), asc(syncOutbox.opId))
+    .limit(limit)
+    .all();
+
+  return rows.map((r) => ({
+    opId: r.opId,
+    entity: r.entity,
+    clientId: r.clientId,
+    op: r.op,
+    data: JSON.parse(r.data) as Record<string, unknown>,
+    updatedAt: r.updatedAt,
+  }));
+}
+
+export function getOutboxCount(): number {
+  const sqlite = getSqlite();
+  const row = sqlite.getFirstSync<{ cnt: number }>('SELECT COUNT(*) as cnt FROM sync_outbox');
+  return Number(row?.cnt ?? 0);
+}
+
+export function getUnackedOutboxClientIds(): Set<string> {
+  const db = getDb();
+  const rows = db.select({ clientId: syncOutbox.clientId }).from(syncOutbox).all();
+  return new Set(rows.map((r) => r.clientId));
+}
+
+export function removeOutboxOpsByIds(opIds: string[]): void {
+  if (opIds.length === 0) return;
+  const db = getDb();
+  db.delete(syncOutbox).where(inArray(syncOutbox.opId, opIds)).run();
+}
+
+export function clearOutbox(): void {
+  const db = getDb();
+  db.delete(syncOutbox).run();
+}
+
+export function enqueueAllActiveToOutbox(): void {
+  const sqlite = getSqlite();
+  const db = getDb();
+  sqlite.withTransactionSync(() => {
+    const allSubjects = db.select().from(subjects).where(isNull(subjects.deletedAt)).all();
+    for (const s of allSubjects) {
+      enqueueOutboxOp('subject', s.clientId, 'upsert', subjectToOutboxData(s), s.updatedAt);
+    }
+    const allSlots = db.select().from(classSlots).where(isNull(classSlots.deletedAt)).all();
+    for (const sl of allSlots) {
+      enqueueOutboxOp('class_slot', sl.clientId, 'upsert', slotToOutboxData(sl), sl.updatedAt);
+    }
+    const allRecords = db
+      .select()
+      .from(attendanceRecords)
+      .where(isNull(attendanceRecords.deletedAt))
+      .all();
+    for (const r of allRecords) {
+      enqueueOutboxOp(
+        'attendance_record',
+        r.clientId,
+        'upsert',
+        recordToOutboxData(r),
+        r.updatedAt
+      );
+    }
+    const allHolidays = db.select().from(holidays).where(isNull(holidays.deletedAt)).all();
+    for (const h of allHolidays) {
+      enqueueOutboxOp('holiday', h.clientId, 'upsert', holidayToOutboxData(h), h.updatedAt);
+    }
+  });
+}
+
 export function getAllSubjects(includeArchived = false): SubjectRow[] {
   const db = getDb();
   if (includeArchived) {
@@ -77,34 +247,65 @@ export function getSubjectById(id: number): SubjectRow | undefined {
 }
 
 export function insertSubject(data: CreateSubjectInput): SubjectRow {
+  const sqlite = getSqlite();
   const db = getDb();
   const now = data.updatedAt ?? Date.now();
-  return db
-    .insert(subjects)
-    .values({
-      ...data,
-      clientId: data.clientId ?? generateUuid(),
-      updatedAt: now,
-      deletedAt: data.deletedAt ?? null,
-    })
-    .returning()
-    .get();
+  let inserted!: SubjectRow;
+
+  sqlite.withTransactionSync(() => {
+    inserted = db
+      .insert(subjects)
+      .values({
+        ...data,
+        clientId: data.clientId ?? generateUuid(),
+        updatedAt: now,
+        deletedAt: data.deletedAt ?? null,
+      })
+      .returning()
+      .get();
+    enqueueOutboxOp(
+      'subject',
+      inserted.clientId,
+      'upsert',
+      subjectToOutboxData(inserted),
+      inserted.updatedAt
+    );
+  });
+
+  return inserted;
 }
 
 export function updateSubject(
   id: number,
   data: Partial<SubjectInsert>
 ): SubjectRow | undefined {
+  const sqlite = getSqlite();
   const db = getDb();
-  return db
-    .update(subjects)
-    .set({
-      ...data,
-      updatedAt: data.updatedAt ?? Date.now(),
-    })
-    .where(and(eq(subjects.id, id), isNull(subjects.deletedAt)))
-    .returning()
-    .get();
+  const now = data.updatedAt ?? Date.now();
+  let updated: SubjectRow | undefined;
+
+  sqlite.withTransactionSync(() => {
+    updated = db
+      .update(subjects)
+      .set({
+        ...data,
+        updatedAt: now,
+      })
+      .where(and(eq(subjects.id, id), isNull(subjects.deletedAt)))
+      .returning()
+      .get();
+    if (updated) {
+      enqueueOutboxOp(
+        'subject',
+        updated.clientId,
+        'upsert',
+        subjectToOutboxData(updated),
+        updated.updatedAt
+      );
+    }
+  });
+
+  return updated;
 }
 
 export function deleteSubject(id: number): void {
@@ -113,7 +314,8 @@ export function deleteSubject(id: number): void {
   const now = Date.now();
 
   sqlite.withTransactionSync(() => {
-    db.update(attendanceRecords)
+    const recs = db
+      .update(attendanceRecords)
       .set({ deletedAt: now, updatedAt: now })
       .where(
         and(
@@ -121,40 +323,68 @@ export function deleteSubject(id: number): void {
           isNull(attendanceRecords.deletedAt)
         )
       )
-      .run();
-    db.update(classSlots)
+      .returning()
+      .all();
+
+    for (const r of recs) {
+      enqueueOutboxOp(
+        'attendance_record',
+        r.clientId,
+        'delete',
+        recordToOutboxData(r),
+        now
+      );
+    }
+
+    const slots = db
+      .update(classSlots)
       .set({ deletedAt: now, updatedAt: now })
       .where(and(eq(classSlots.subjectId, id), isNull(classSlots.deletedAt)))
-      .run();
-    db.update(subjects)
+      .returning()
+      .all();
+
+    for (const sl of slots) {
+      enqueueOutboxOp('class_slot', sl.clientId, 'delete', slotToOutboxData(sl), now);
+    }
+
+    const deletedSubs = db
+      .update(subjects)
       .set({ deletedAt: now, updatedAt: now })
       .where(and(eq(subjects.id, id), isNull(subjects.deletedAt)))
-      .run();
+      .returning()
+      .all();
+
+    for (const s of deletedSubs) {
+      enqueueOutboxOp('subject', s.clientId, 'delete', subjectToOutboxData(s), now);
+    }
   });
 }
 
 export function archiveSubject(id: number): void {
-  const db = getDb();
-  db.update(subjects)
-    .set({ archived: true, updatedAt: Date.now() })
-    .where(and(eq(subjects.id, id), isNull(subjects.deletedAt)))
-    .run();
+  updateSubject(id, { archived: true });
 }
 
 export function unarchiveSubject(id: number): void {
-  const db = getDb();
-  db.update(subjects)
-    .set({ archived: false, updatedAt: Date.now() })
-    .where(and(eq(subjects.id, id), isNull(subjects.deletedAt)))
-    .run();
+  updateSubject(id, { archived: false });
 }
 
 export function archiveAllSubjects(): void {
+  const sqlite = getSqlite();
   const db = getDb();
-  db.update(subjects)
-    .set({ archived: true, updatedAt: Date.now() })
-    .where(and(eq(subjects.archived, false), isNull(subjects.deletedAt)))
-    .run();
+  const now = Date.now();
+
+  sqlite.withTransactionSync(() => {
+    const updated = db
+      .update(subjects)
+      .set({ archived: true, updatedAt: now })
+      .where(and(eq(subjects.archived, false), isNull(subjects.deletedAt)))
+      .returning()
+      .all();
+
+    for (const s of updated) {
+      enqueueOutboxOp('subject', s.clientId, 'upsert', subjectToOutboxData(s), now);
+    }
+  });
 }
 
 export function getSlotsForSubject(subjectId: number): ClassSlotRow[] {
@@ -190,45 +420,78 @@ export function getSlotsForWeekday(weekday: number): ClassSlotRow[] {
 }
 
 export function insertSlot(data: CreateSlotInput): ClassSlotRow {
+  const sqlite = getSqlite();
   const db = getDb();
-  const subjectRow = db
-    .select()
-    .from(subjects)
-    .where(and(eq(subjects.id, data.subjectId), isNull(subjects.deletedAt)))
-    .get();
-  const subjectClientId = data.subjectClientId ?? subjectRow?.clientId;
-  if (!subjectClientId) {
-    throw new Error(`Subject ${data.subjectId} not found`);
-  }
-  return db
-    .insert(classSlots)
-    .values({
-      ...data,
-      clientId: data.clientId ?? generateUuid(),
-      subjectClientId,
-      updatedAt: data.updatedAt ?? Date.now(),
-      deletedAt: data.deletedAt ?? null,
-    })
-    .returning()
-    .get();
+  const now = data.updatedAt ?? Date.now();
+  let inserted!: ClassSlotRow;
+
+  sqlite.withTransactionSync(() => {
+    const subjectRow = db
+      .select()
+      .from(subjects)
+      .where(and(eq(subjects.id, data.subjectId), isNull(subjects.deletedAt)))
+      .get();
+    const subjectClientId = data.subjectClientId ?? subjectRow?.clientId;
+    if (!subjectClientId) {
+      throw new Error(`Subject ${data.subjectId} not found`);
+    }
+    inserted = db
+      .insert(classSlots)
+      .values({
+        ...data,
+        clientId: data.clientId ?? generateUuid(),
+        subjectClientId,
+        updatedAt: now,
+        deletedAt: data.deletedAt ?? null,
+      })
+      .returning()
+      .get();
+    enqueueOutboxOp(
+      'class_slot',
+      inserted.clientId,
+      'upsert',
+      slotToOutboxData(inserted),
+      inserted.updatedAt
+    );
+  });
+
+  return inserted;
 }
 
 export function deleteSlot(id: number): void {
+  const sqlite = getSqlite();
   const db = getDb();
   const now = Date.now();
-  db.update(classSlots)
-    .set({ deletedAt: now, updatedAt: now })
-    .where(and(eq(classSlots.id, id), isNull(classSlots.deletedAt)))
-    .run();
+
+  sqlite.withTransactionSync(() => {
+    const deleted = db
+      .update(classSlots)
+      .set({ deletedAt: now, updatedAt: now })
+      .where(and(eq(classSlots.id, id), isNull(classSlots.deletedAt)))
+      .returning()
+      .all();
+    for (const sl of deleted) {
+      enqueueOutboxOp('class_slot', sl.clientId, 'delete', slotToOutboxData(sl), now);
+    }
+  });
 }
 
 export function deleteSlotsForSubject(subjectId: number): void {
+  const sqlite = getSqlite();
   const db = getDb();
   const now = Date.now();
-  db.update(classSlots)
-    .set({ deletedAt: now, updatedAt: now })
-    .where(and(eq(classSlots.subjectId, subjectId), isNull(classSlots.deletedAt)))
-    .run();
+
+  sqlite.withTransactionSync(() => {
+    const deleted = db
+      .update(classSlots)
+      .set({ deletedAt: now, updatedAt: now })
+      .where(and(eq(classSlots.subjectId, subjectId), isNull(classSlots.deletedAt)))
+      .returning()
+      .all();
+    for (const sl of deleted) {
+      enqueueOutboxOp('class_slot', sl.clientId, 'delete', slotToOutboxData(sl), now);
+    }
+  });
 }
 
 export function replaceSlotsForSubject(
@@ -265,10 +528,21 @@ export function replaceSlotsForSubject(
       if (remainingIncoming.has(k) && !keptExistingKeys.has(k)) {
         keptExistingKeys.add(k);
       } else {
-        db.update(classSlots)
+        const tombstoned = db
+          .update(classSlots)
           .set({ deletedAt: now, updatedAt: now })
           .where(eq(classSlots.id, slot.id))
-          .run();
+          .returning()
+          .get();
+        if (tombstoned) {
+          enqueueOutboxOp(
+            'class_slot',
+            tombstoned.clientId,
+            'delete',
+            slotToOutboxData(tombstoned),
+            now
+          );
+        }
       }
     }
 
@@ -277,7 +551,8 @@ export function replaceSlotsForSubject(
       const k = slotKey(slot);
       if (keptExistingKeys.has(k) || seenNew.has(k)) continue;
       seenNew.add(k);
-      db.insert(classSlots)
+      const created = db
+        .insert(classSlots)
         .values({
           clientId: generateUuid(),
           subjectId,
@@ -288,7 +563,15 @@ export function replaceSlotsForSubject(
           updatedAt: now,
           deletedAt: null,
         })
-        .run();
+        .returning()
+        .get();
+      enqueueOutboxOp(
+        'class_slot',
+        created.clientId,
+        'upsert',
+        slotToOutboxData(created),
+        now
+      );
     }
   });
 }
@@ -357,82 +640,97 @@ export function getRecordsInRange(
 }
 
 export function upsertRecord(data: UpsertRecordInput): AttendanceRecordRow {
+  const sqlite = getSqlite();
   const db = getDb();
   const noteValue = data.note ?? '';
   const now = data.updatedAt ?? Date.now();
-  const existing = data.slotId
-    ? db
-        .select()
-        .from(attendanceRecords)
-        .where(
-          and(
-            eq(attendanceRecords.slotId, data.slotId),
-            eq(attendanceRecords.date, data.date),
-            isNull(attendanceRecords.deletedAt)
+  let saved!: AttendanceRecordRow;
+
+  sqlite.withTransactionSync(() => {
+    const existing = data.slotId
+      ? db
+          .select()
+          .from(attendanceRecords)
+          .where(
+            and(
+              eq(attendanceRecords.slotId, data.slotId),
+              eq(attendanceRecords.date, data.date),
+              isNull(attendanceRecords.deletedAt)
+            )
           )
-        )
-        .get()
-    : db
-        .select()
-        .from(attendanceRecords)
-        .where(
-          and(
-            isNull(attendanceRecords.slotId),
-            eq(attendanceRecords.subjectId, data.subjectId),
-            eq(attendanceRecords.date, data.date),
-            eq(attendanceRecords.note, noteValue),
-            isNull(attendanceRecords.deletedAt)
+          .get()
+      : db
+          .select()
+          .from(attendanceRecords)
+          .where(
+            and(
+              isNull(attendanceRecords.slotId),
+              eq(attendanceRecords.subjectId, data.subjectId),
+              eq(attendanceRecords.date, data.date),
+              eq(attendanceRecords.note, noteValue),
+              isNull(attendanceRecords.deletedAt)
+            )
           )
-        )
+          .get();
+
+    if (existing) {
+      saved = db
+        .update(attendanceRecords)
+        .set({
+          status: data.status,
+          note: data.note ?? existing.note ?? '',
+          updatedAt: now,
+          deletedAt: null,
+        })
+        .where(eq(attendanceRecords.id, existing.id))
+        .returning()
         .get();
+    } else {
+      const subjectRow = db
+        .select()
+        .from(subjects)
+        .where(and(eq(subjects.id, data.subjectId), isNull(subjects.deletedAt)))
+        .get();
+      const subjectClientId = data.subjectClientId ?? subjectRow?.clientId;
+      if (!subjectClientId) {
+        throw new Error(`Subject ${data.subjectId} not found`);
+      }
 
-  if (existing) {
-    return db
-      .update(attendanceRecords)
-      .set({
-        status: data.status,
-        note: data.note ?? existing.note ?? '',
-        updatedAt: now,
-        deletedAt: null,
-      })
-      .where(eq(attendanceRecords.id, existing.id))
-      .returning()
-      .get();
-  }
+      let slotClientId: string | null = data.slotClientId ?? null;
+      if (!slotClientId && data.slotId !== null && data.slotId !== undefined) {
+        const slotRow = db
+          .select()
+          .from(classSlots)
+          .where(eq(classSlots.id, data.slotId))
+          .get();
+        slotClientId = slotRow?.clientId ?? null;
+      }
 
-  const subjectRow = db
-    .select()
-    .from(subjects)
-    .where(and(eq(subjects.id, data.subjectId), isNull(subjects.deletedAt)))
-    .get();
-  const subjectClientId = data.subjectClientId ?? subjectRow?.clientId;
-  if (!subjectClientId) {
-    throw new Error(`Subject ${data.subjectId} not found`);
-  }
+      saved = db
+        .insert(attendanceRecords)
+        .values({
+          ...data,
+          clientId: data.clientId ?? generateUuid(),
+          subjectClientId,
+          slotClientId,
+          note: noteValue,
+          updatedAt: now,
+          deletedAt: data.deletedAt ?? null,
+        })
+        .returning()
+        .get();
+    }
 
-  let slotClientId: string | null = data.slotClientId ?? null;
-  if (!slotClientId && data.slotId !== null && data.slotId !== undefined) {
-    const slotRow = db
-      .select()
-      .from(classSlots)
-      .where(eq(classSlots.id, data.slotId))
-      .get();
-    slotClientId = slotRow?.clientId ?? null;
-  }
+    enqueueOutboxOp(
+      'attendance_record',
+      saved.clientId,
+      'upsert',
+      recordToOutboxData(saved),
+      saved.updatedAt
+    );
+  });
 
-  return db
-    .insert(attendanceRecords)
-    .values({
-      ...data,
-      clientId: data.clientId ?? generateUuid(),
-      subjectClientId,
-      slotClientId,
-      note: noteValue,
-      updatedAt: now,
-      deletedAt: data.deletedAt ?? null,
-    })
-    .returning()
-    .get();
+  return saved;
 }
 
 export function updateRecordById(
@@ -440,29 +738,61 @@ export function updateRecordById(
   status: 'present' | 'absent' | 'no_class',
   note?: string
 ): AttendanceRecordRow | undefined {
+  const sqlite = getSqlite();
   const db = getDb();
+  const now = Date.now();
   const patch: Partial<AttendanceRecordInsert> = {
     status,
-    updatedAt: Date.now(),
+    updatedAt: now,
   };
   if (note !== undefined) {
     patch.note = note;
   }
-  return db
-    .update(attendanceRecords)
-    .set(patch)
-    .where(and(eq(attendanceRecords.id, id), isNull(attendanceRecords.deletedAt)))
-    .returning()
-    .get();
+
+  let updated: AttendanceRecordRow | undefined;
+  sqlite.withTransactionSync(() => {
+    updated = db
+      .update(attendanceRecords)
+      .set(patch)
+      .where(and(eq(attendanceRecords.id, id), isNull(attendanceRecords.deletedAt)))
+      .returning()
+      .get();
+    if (updated) {
+      enqueueOutboxOp(
+        'attendance_record',
+        updated.clientId,
+        'upsert',
+        recordToOutboxData(updated),
+        updated.updatedAt
+      );
+    }
+  });
+
+  return updated;
 }
 
 export function deleteRecord(id: number): void {
+  const sqlite = getSqlite();
   const db = getDb();
   const now = Date.now();
-  db.update(attendanceRecords)
-    .set({ deletedAt: now, updatedAt: now })
-    .where(and(eq(attendanceRecords.id, id), isNull(attendanceRecords.deletedAt)))
-    .run();
+
+  sqlite.withTransactionSync(() => {
+    const deleted = db
+      .update(attendanceRecords)
+      .set({ deletedAt: now, updatedAt: now })
+      .where(and(eq(attendanceRecords.id, id), isNull(attendanceRecords.deletedAt)))
+      .returning()
+      .all();
+    for (const r of deleted) {
+      enqueueOutboxOp(
+        'attendance_record',
+        r.clientId,
+        'delete',
+        recordToOutboxData(r),
+        now
+      );
+    }
+  });
 }
 
 export function getAttendanceCounts(
@@ -513,41 +843,59 @@ export function getHolidayForDate(date: string): HolidayRow | undefined {
 }
 
 export function insertHoliday(date: string, reason: string): HolidayRow {
+  const sqlite = getSqlite();
   const db = getDb();
   const now = Date.now();
-  const existing = db
-    .select()
-    .from(holidays)
-    .where(and(eq(holidays.date, date), isNull(holidays.deletedAt)))
-    .get();
-  if (existing) {
-    return db
-      .update(holidays)
-      .set({ reason, updatedAt: now })
-      .where(eq(holidays.id, existing.id))
-      .returning()
+  let saved!: HolidayRow;
+
+  sqlite.withTransactionSync(() => {
+    const existing = db
+      .select()
+      .from(holidays)
+      .where(and(eq(holidays.date, date), isNull(holidays.deletedAt)))
       .get();
-  }
-  return db
-    .insert(holidays)
-    .values({
-      clientId: generateUuid(),
-      date,
-      reason,
-      updatedAt: now,
-      deletedAt: null,
-    })
-    .returning()
-    .get();
+    if (existing) {
+      saved = db
+        .update(holidays)
+        .set({ reason, updatedAt: now })
+        .where(eq(holidays.id, existing.id))
+        .returning()
+        .get();
+    } else {
+      saved = db
+        .insert(holidays)
+        .values({
+          clientId: generateUuid(),
+          date,
+          reason,
+          updatedAt: now,
+          deletedAt: null,
+        })
+        .returning()
+        .get();
+    }
+    enqueueOutboxOp('holiday', saved.clientId, 'upsert', holidayToOutboxData(saved), now);
+  });
+
+  return saved;
 }
 
 export function deleteHoliday(id: number): void {
+  const sqlite = getSqlite();
   const db = getDb();
   const now = Date.now();
-  db.update(holidays)
-    .set({ deletedAt: now, updatedAt: now })
-    .where(and(eq(holidays.id, id), isNull(holidays.deletedAt)))
-    .run();
+
+  sqlite.withTransactionSync(() => {
+    const deleted = db
+      .update(holidays)
+      .set({ deletedAt: now, updatedAt: now })
+      .where(and(eq(holidays.id, id), isNull(holidays.deletedAt)))
+      .returning()
+      .all();
+    for (const h of deleted) {
+      enqueueOutboxOp('holiday', h.clientId, 'delete', holidayToOutboxData(h), now);
+    }
+  });
 }
 
 export function markDateRangeAsHoliday(
@@ -555,33 +903,54 @@ export function markDateRangeAsHoliday(
   end: string,
   reason: string
 ): void {
+  const sqlite = getSqlite();
   const db = getDb();
   const dates = getDateRange(start, end);
   const now = Date.now();
 
-  for (const dateStr of dates) {
-    const existing = db
-      .select()
-      .from(holidays)
-      .where(and(eq(holidays.date, dateStr), isNull(holidays.deletedAt)))
-      .get();
-    if (!existing) {
-      db.insert(holidays)
-        .values({
-          clientId: generateUuid(),
-          date: dateStr,
-          reason,
-          updatedAt: now,
-          deletedAt: null,
-        })
-        .run();
-    } else if (reason && existing.reason !== reason) {
-      db.update(holidays)
-        .set({ reason, updatedAt: now })
-        .where(eq(holidays.id, existing.id))
-        .run();
+  sqlite.withTransactionSync(() => {
+    for (const dateStr of dates) {
+      const existing = db
+        .select()
+        .from(holidays)
+        .where(and(eq(holidays.date, dateStr), isNull(holidays.deletedAt)))
+        .get();
+      if (!existing) {
+        const created = db
+          .insert(holidays)
+          .values({
+            clientId: generateUuid(),
+            date: dateStr,
+            reason,
+            updatedAt: now,
+            deletedAt: null,
+          })
+          .returning()
+          .get();
+        enqueueOutboxOp(
+          'holiday',
+          created.clientId,
+          'upsert',
+          holidayToOutboxData(created),
+          now
+        );
+      } else if (reason && existing.reason !== reason) {
+        const updated = db
+          .update(holidays)
+          .set({ reason, updatedAt: now })
+          .where(eq(holidays.id, existing.id))
+          .returning()
+          .get();
+        enqueueOutboxOp(
+          'holiday',
+          updated.clientId,
+          'upsert',
+          holidayToOutboxData(updated),
+          now
+        );
+      }
     }
-  }
+  });
 }
 
 export function purgeAckedTombstones(options?: {
@@ -593,7 +962,7 @@ export function purgeAckedTombstones(options?: {
   const db = getDb();
   const now = options?.now ?? Date.now();
   const cutoff = now - (options?.maxAgeMs ?? TOMBSTONE_RETENTION_MS);
-  const unacked = options?.unackedClientIds ?? new Set<string>();
+  const unacked = options?.unackedClientIds ?? getUnackedOutboxClientIds();
   let purged = 0;
 
   sqlite.withTransactionSync(() => {
@@ -719,7 +1088,10 @@ export function exportAllData(): DatabaseBackupPayload {
   };
 }
 
-export function restoreAllData(payload: DatabaseBackupPayload): void {
+export function restoreAllData(
+  payload: DatabaseBackupPayload,
+  options?: { enqueueOutbox?: boolean }
+): void {
   const sqlite = getSqlite();
   const db = getDb();
   const normalized = backfillSnapshotToV2(payload);
@@ -729,21 +1101,48 @@ export function restoreAllData(payload: DatabaseBackupPayload): void {
     db.delete(classSlots).run();
     db.delete(subjects).run();
     db.delete(holidays).run();
+    if (options?.enqueueOutbox) {
+      db.delete(syncOutbox).run();
+    }
 
     for (const s of normalized.subjects) {
       db.insert(subjects).values(s).run();
+      if (options?.enqueueOutbox && s.deletedAt === null) {
+        enqueueOutboxOp('subject', s.clientId, 'upsert', subjectToOutboxData(s), s.updatedAt);
+      }
     }
 
     for (const slot of normalized.classSlots) {
       db.insert(classSlots).values(slot).run();
+      if (options?.enqueueOutbox && slot.deletedAt === null) {
+        enqueueOutboxOp(
+          'class_slot',
+          slot.clientId,
+          'upsert',
+          slotToOutboxData(slot),
+          slot.updatedAt
+        );
+      }
     }
 
     for (const rec of normalized.attendanceRecords) {
       db.insert(attendanceRecords).values(rec).run();
+      if (options?.enqueueOutbox && rec.deletedAt === null) {
+        enqueueOutboxOp(
+          'attendance_record',
+          rec.clientId,
+          'upsert',
+          recordToOutboxData(rec),
+          rec.updatedAt
+        );
+      }
     }
 
     for (const h of normalized.holidays) {
       db.insert(holidays).values(h).run();
+      if (options?.enqueueOutbox && h.deletedAt === null) {
+        enqueueOutboxOp('holiday', h.clientId, 'upsert', holidayToOutboxData(h), h.updatedAt);
+      }
     }
   });
 }
@@ -753,6 +1152,7 @@ export function clearAllData(): void {
   const db = getDb();
 
   sqlite.withTransactionSync(() => {
+    db.delete(syncOutbox).run();
     db.delete(attendanceRecords).run();
     db.delete(classSlots).run();
     db.delete(subjects).run();

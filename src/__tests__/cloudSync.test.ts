@@ -1,10 +1,24 @@
 /// <reference types="jest" />
 import type { DatabaseBackupPayload } from '../db/queries';
+import type { SyncEntityType, SyncOutboxItem } from '../db/schema';
+import {
+  clearSyncMetadata,
+  initializeSyncState,
+  pushCloudData,
+  syncNow,
+  syncOnSessionStart,
+  syncOutboxChanged,
+  useSyncStore,
+} from '../services/cloudSync';
+import { useAuthStore } from '../store/authStore';
 
 const mockStorage = new Map<string, string>();
+const mockOutbox = new Map<string, SyncOutboxItem>();
+let mockOpCounter = 0;
+
 const mockLocalData: { payload: DatabaseBackupPayload } = {
   payload: {
-    version: 1,
+    version: 2,
     exportedAt: '2026-12-01T00:00:00.000Z',
     subjects: [],
     classSlots: [],
@@ -13,13 +27,26 @@ const mockLocalData: { payload: DatabaseBackupPayload } = {
   },
 };
 
+function addMockOutboxOp(clientId = 'rec-1', entity: SyncEntityType = 'attendance_record', updatedAt = Date.now()) {
+  mockOpCounter += 1;
+  mockOutbox.set(clientId, {
+    opId: `op-${mockOpCounter}`,
+    entity,
+    clientId,
+    op: 'upsert',
+    data: { clientId, updatedAt },
+    updatedAt,
+  });
+}
+
 const mockRestoreAllData = jest.fn((next: DatabaseBackupPayload) => {
   mockLocalData.payload = next;
 });
 const mockExportAllData = jest.fn(() => mockLocalData.payload);
 const mockClearAllData = jest.fn(() => {
+  mockOutbox.clear();
   mockLocalData.payload = {
-    version: 1,
+    version: 2,
     exportedAt: '2026-12-01T00:00:00.000Z',
     subjects: [],
     classSlots: [],
@@ -59,6 +86,22 @@ jest.mock('../db/queries', () => ({
   exportAllData: () => mockExportAllData(),
   restoreAllData: (payload: DatabaseBackupPayload) => mockRestoreAllData(payload),
   clearAllData: () => mockClearAllData(),
+  getOutboxCount: () => mockOutbox.size,
+  getOutboxItems: (limit = 200) => Array.from(mockOutbox.values()).slice(0, limit),
+  removeOutboxOpsByIds: (opIds: string[]) => {
+    const idSet = new Set(opIds);
+    for (const [k, v] of mockOutbox.entries()) {
+      if (idSet.has(v.opId)) {
+        mockOutbox.delete(k);
+      }
+    }
+  },
+  clearOutbox: () => {
+    mockOutbox.clear();
+  },
+  enqueueAllActiveToOutbox: () => {
+    addMockOutboxOp('migrated-1', 'subject');
+  },
 }));
 
 jest.mock('../store/subjectsStore', () => ({
@@ -75,19 +118,6 @@ jest.mock('../store/subjectsStore', () => ({
   ),
 }));
 
-// eslint-disable-next-line import/first
-import {
-  clearSyncMetadata,
-  initializeSyncState,
-  markLocalDirty,
-  pushCloudData,
-  syncNow,
-  syncOnSessionStart,
-  useSyncStore,
-} from '../services/cloudSync';
-// eslint-disable-next-line import/first
-import { useAuthStore } from '../store/authStore';
-
 function jsonResponse(body: unknown, status = 200): Response {
   return {
     ok: status >= 200 && status < 300,
@@ -100,6 +130,8 @@ describe('cloudSync', () => {
   beforeEach(async () => {
     jest.clearAllMocks();
     mockStorage.clear();
+    mockOutbox.clear();
+    mockOpCounter = 0;
     mockClearAllData();
     useAuthStore.setState({
       user: { id: 'user-1', name: 'Swarnim', email: 'swaru@example.com', token: 'tok-1' },
@@ -131,7 +163,8 @@ describe('cloudSync', () => {
       return Promise.resolve(jsonResponse({ version: 2 }, 200));
     }) as jest.Mock;
 
-    await markLocalDirty();
+    addMockOutboxOp('rec-1');
+    syncOutboxChanged();
     const p1 = syncNow();
     const p2 = syncNow();
     const p3 = syncNow();
@@ -144,8 +177,8 @@ describe('cloudSync', () => {
 
     expect(fetchCalls).toBe(1);
 
-    // Call syncNow while first request is still in flight -> triggers pendingRerun
-    await markLocalDirty();
+    addMockOutboxOp('rec-1');
+    syncOutboxChanged();
     const inFlightResult = syncNow();
     expect(fetchCalls).toBe(1);
 
@@ -161,20 +194,19 @@ describe('cloudSync', () => {
   it('preserves dirty on 401 (stops retrying, sets authExpired) and on 5xx (sets offline, schedules retry)', async () => {
     jest.useFakeTimers();
 
-    await markLocalDirty();
+    addMockOutboxOp('rec-1');
+    syncOutboxChanged();
     global.fetch = jest.fn().mockResolvedValue(jsonResponse({ message: 'expired' }, 401));
 
     const res401 = await syncNow({ immediate: true });
     expect(res401).toEqual({ ok: false, status: 401 });
     expect(useSyncStore.getState().status).toBe('authExpired');
     expect(useSyncStore.getState().isDirty).toBe(true);
-    expect(mockStorage.get('sync_dirty_flag_v1')).toBe('1');
+    expect(mockOutbox.size).toBe(1);
 
-    // Should not retry after 401
     jest.advanceTimersByTime(30000);
     expect(global.fetch).toHaveBeenCalledTimes(1);
 
-    // Reset status to offline for 5xx test
     useSyncStore.getState().setSyncState({ status: 'offline' });
     (global.fetch as jest.Mock).mockClear();
     (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ message: 'err' }, 500));
@@ -184,14 +216,13 @@ describe('cloudSync', () => {
     expect(useSyncStore.getState().status).toBe('offline');
     expect(useSyncStore.getState().isDirty).toBe(true);
 
-    // Scheduled backoff retry fires cleanly
     await jest.advanceTimersByTimeAsync(2000);
     expect((global.fetch as jest.Mock).mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
   it('pushes before pulling on startup and aborts pull if push fails', async () => {
-    mockStorage.set('sync_dirty_flag_v1', '1');
-    mockStorage.set('sync_pending_count_v1', '2');
+    addMockOutboxOp('rec-1');
+    addMockOutboxOp('rec-2');
     useSyncStore.getState().setSyncState({ isInitialized: false });
 
     const callMethods: string[] = [];
@@ -200,7 +231,7 @@ describe('cloudSync', () => {
       if (init?.method === 'POST') {
         return jsonResponse({ message: 'down' }, 503);
       }
-      return jsonResponse({ payload: { version: 1, exportedAt: '2026-12-01', subjects: [], classSlots: [], attendanceRecords: [], holidays: [] }, version: 1 }, 200);
+      return jsonResponse({ payload: { version: 2, exportedAt: '2026-12-01', subjects: [], classSlots: [], attendanceRecords: [], holidays: [] }, version: 1 }, 200);
     }) as jest.Mock;
 
     const failedStart = await syncOnSessionStart();
@@ -208,7 +239,6 @@ describe('cloudSync', () => {
     expect(callMethods).toEqual(['POST']);
     expect(mockRestoreAllData).not.toHaveBeenCalled();
 
-    // Now push succeeds -> pull executes after push
     callMethods.length = 0;
     global.fetch = jest.fn(async (_url: string, init?: RequestInit) => {
       callMethods.push(init?.method ?? 'GET');
@@ -217,7 +247,7 @@ describe('cloudSync', () => {
       }
       return jsonResponse({
         payload: {
-          version: 1,
+          version: 2,
           exportedAt: '2026-12-01T00:00:00.000Z',
           subjects: [],
           classSlots: [],
@@ -236,13 +266,15 @@ describe('cloudSync', () => {
   });
 
   it('merges non-conflicting server and local items on 409 without integer ID collisions and re-pushes', async () => {
+    addMockOutboxOp('s-local-1', 'subject');
     useSyncStore.getState().setSyncState({ serverVersion: 1, isDirty: true, pendingCount: 1 });
     mockLocalData.payload = {
-      version: 1,
+      version: 2,
       exportedAt: '2026-12-01T00:00:00.000Z',
       subjects: [
         {
           id: 1,
+          clientId: 's-local-1',
           name: 'Pathology',
           color: '#E8D57E',
           colorTint: '#FBF4D6',
@@ -265,11 +297,12 @@ describe('cloudSync', () => {
     };
 
     const serverPayload: DatabaseBackupPayload = {
-      version: 1,
+      version: 2,
       exportedAt: '2026-12-01T00:00:00.000Z',
       subjects: [
         {
-          id: 1, // collides numerically with local Pathology!
+          id: 1,
+          clientId: 's-server-1',
           name: 'Microbiology',
           color: '#D4A5D0',
           colorTint: '#F5E8F4',
@@ -324,7 +357,7 @@ describe('cloudSync', () => {
     expect(useSyncStore.getState().isDirty).toBe(false);
   });
 
-  it('does not clear dirty if a mutation happens while push is in flight', async () => {
+  it('does not clear outbox if a mutation happens while push is in flight', async () => {
     let resolveFirstPost!: (res: Response) => void;
     global.fetch = jest.fn(() => {
       return new Promise<Response>((resolve) => {
@@ -332,26 +365,28 @@ describe('cloudSync', () => {
       });
     }) as jest.Mock;
 
-    await markLocalDirty();
+    addMockOutboxOp('rec-1');
+    syncOutboxChanged();
     const firstPush = pushCloudData();
 
-    // User mutates locally while first POST is in flight
-    await markLocalDirty();
+    addMockOutboxOp('rec-1');
+    syncOutboxChanged();
     resolveFirstPost(jsonResponse({ version: 1 }, 200));
 
     const res = await firstPush;
     expect(res).toEqual({ ok: true, status: 200 });
     expect(useSyncStore.getState().isDirty).toBe(true);
-    expect(mockStorage.get('sync_dirty_flag_v1')).toBe('1');
+    expect(mockOutbox.size).toBe(1);
     expect(useSyncStore.getState().serverVersion).toBe(1);
   });
 
-  it('blocks login as different userId when local dirty edits exist until user confirms discard', async () => {
+  it('blocks login as different userId when local outbox is non-empty until user confirms discard', async () => {
     mockStorage.set(
       'auth_user',
       JSON.stringify({ id: 'user-1', name: 'Swarnim', email: 'user1@example.com', token: 'expired' })
     );
-    await markLocalDirty();
+    addMockOutboxOp('rec-1');
+    syncOutboxChanged();
     await initializeSyncState();
     mockClearAllData.mockClear();
 
@@ -369,7 +404,6 @@ describe('cloudSync', () => {
     expect(mockClearAllData).not.toHaveBeenCalled();
     expect(useSyncStore.getState().isDirty).toBe(true);
 
-    // Cancel keeps local dirty data intact
     useAuthStore.getState().cancelAccountSwitch();
     expect(useAuthStore.getState().pendingAccountSwitch).toBeNull();
     expect(useSyncStore.getState().isDirty).toBe(true);

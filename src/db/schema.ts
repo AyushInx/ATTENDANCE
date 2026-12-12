@@ -86,6 +86,17 @@ export const holidays = sqliteTable(
   ]
 );
 
+export const syncOutbox = sqliteTable('sync_outbox', {
+  opId: text('op_id').primaryKey(),
+  entity: text('entity', {
+    enum: ['subject', 'class_slot', 'attendance_record', 'holiday'],
+  }).notNull(),
+  clientId: text('client_id').notNull().unique(),
+  op: text('op', { enum: ['upsert', 'delete'] }).notNull(),
+  data: text('data').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
 export type SubjectRow = typeof subjects.$inferSelect;
 export type SubjectInsert = typeof subjects.$inferInsert;
 export type ClassSlotRow = typeof classSlots.$inferSelect;
@@ -94,3 +105,15 @@ export type AttendanceRecordRow = typeof attendanceRecords.$inferSelect;
 export type AttendanceRecordInsert = typeof attendanceRecords.$inferInsert;
 export type HolidayRow = typeof holidays.$inferSelect;
 export type HolidayInsert = typeof holidays.$inferInsert;
+export type SyncOutboxRow = typeof syncOutbox.$inferSelect;
+export type SyncEntityType = 'subject' | 'class_slot' | 'attendance_record' | 'holiday';
+export type SyncOpType = 'upsert' | 'delete';
+
+export interface SyncOutboxItem {
+  opId: string;
+  entity: SyncEntityType;
+  clientId: string;
+  op: SyncOpType;
+  data: Record<string, unknown>;
+  updatedAt: number;
+}

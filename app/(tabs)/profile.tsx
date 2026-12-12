@@ -36,7 +36,7 @@ import {
   useSettingsStore,
   useSubjectsStore,
 } from '../../src/store';
-import { markLocalDirty, syncNow } from '../../src/services/cloudSync';
+import { syncNow, syncOutboxChanged } from '../../src/services/cloudSync';
 import {
   exportAttendanceCsvFile,
   exportAttendancePdfFile,
@@ -141,7 +141,7 @@ export default function ProfileScreen() {
         loadSubjects();
         loadHolidays();
         await resyncNotifications();
-        await markLocalDirty();
+        syncOutboxChanged();
         syncNow().catch(() => {});
         showFeedback('backup restored successfully');
       }

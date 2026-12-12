@@ -258,7 +258,7 @@ export async function pickAndRestoreBackupFile(): Promise<boolean> {
         const validated = backupSchema.parse(
           JSON.parse(text)
         ) as DatabaseBackupPayload;
-        restoreAllData(validated);
+        restoreAllData(validated, { enqueueOutbox: true });
         resolve(true);
       } catch (err) {
         reject(err);

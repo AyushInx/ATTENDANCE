@@ -13,8 +13,8 @@ import { initializeDb } from '../db';
 import * as queries from '../db/queries';
 import {
   initializeSyncState,
-  markLocalDirty,
   syncNow,
+  syncOutboxChanged,
 } from '../services/cloudSync';
 import { useAuthStore } from '../store/authStore';
 
@@ -39,11 +39,10 @@ interface NotificationActionPayload {
   type?: string;
   slotId?: number;
   subjectId?: number;
+  slotClientId?: string;
+  subjectClientId?: string;
 }
 
-/**
- * Persists a notification quick-action directly into SQLite even if the app is closed.
- */
 async function handleBackgroundNotificationResponse(
   response: Notifications.NotificationResponse
 ): Promise<void> {
@@ -53,15 +52,42 @@ async function handleBackgroundNotificationResponse(
   }
 
   const rawData = response.notification.request.content.data as NotificationActionPayload | undefined;
-  if (rawData?.type !== 'class_reminder' || !rawData.subjectId || !rawData.slotId) {
+  if (
+    rawData?.type !== 'class_reminder' ||
+    (!rawData.subjectId && !rawData.subjectClientId) ||
+    (!rawData.slotId && !rawData.slotClientId)
+  ) {
     return;
   }
 
   const status = actionId === ACTION_MARK_PRESENT ? 'present' : 'absent';
   await initializeDb();
+
+  let resolvedSubjectId = rawData.subjectId ? Number(rawData.subjectId) : 0;
+  let resolvedSlotId = rawData.slotId ? Number(rawData.slotId) : 0;
+
+  if (rawData.subjectClientId) {
+    const matchedSubject = queries
+      .getAllSubjects(true)
+      .find((s) => s.clientId === rawData.subjectClientId);
+    if (matchedSubject) resolvedSubjectId = matchedSubject.id;
+  }
+  if (rawData.slotClientId) {
+    const matchedSlot = queries
+      .getAllSlots()
+      .find((sl) => sl.clientId === rawData.slotClientId);
+    if (matchedSlot) resolvedSlotId = matchedSlot.id;
+  }
+
+  if (!resolvedSubjectId || !resolvedSlotId) {
+    return;
+  }
+
   queries.upsertRecord({
-    slotId: Number(rawData.slotId),
-    subjectId: Number(rawData.subjectId),
+    slotId: resolvedSlotId,
+    subjectId: resolvedSubjectId,
+    slotClientId: rawData.slotClientId,
+    subjectClientId: rawData.subjectClientId,
     date: toDateString(new Date()),
     status,
     isExtra: false,
@@ -72,7 +98,7 @@ async function handleBackgroundNotificationResponse(
     await useAuthStore.getState().initialize();
   }
   await initializeSyncState();
-  await markLocalDirty();
+  syncOutboxChanged();
   await syncNow({ immediate: true }).catch(() => {});
 
   try {
@@ -222,6 +248,8 @@ export async function scheduleAllNotifications(
           data: {
             slotId: slot.id,
             subjectId: subject.id,
+            slotClientId: slot.clientId,
+            subjectClientId: subject.clientId,
             type: 'class_reminder',
           },
           sound: 'default',

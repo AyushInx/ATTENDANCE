@@ -6,6 +6,9 @@ import type {
   HolidayRow,
   SubjectInsert,
   SubjectRow,
+  SyncEntityType,
+  SyncOpType,
+  SyncOutboxItem,
 } from './schema';
 import {
   backfillSnapshotToV2,
@@ -61,6 +64,7 @@ export interface WebStoreData {
   classSlots: ClassSlotRow[];
   attendanceRecords: AttendanceRecordRow[];
   holidays: HolidayRow[];
+  syncOutbox: SyncOutboxItem[];
 }
 
 export interface StorageLike {
@@ -76,10 +80,91 @@ function emptyStore(): WebStoreData {
     classSlots: [],
     attendanceRecords: [],
     holidays: [],
+    syncOutbox: [],
   };
 }
 
 let cachedStore: WebStoreData | null = null;
+
+function subjectToOutboxData(s: SubjectRow): Record<string, unknown> {
+  return {
+    clientId: s.clientId,
+    name: s.name,
+    color: s.color,
+    colorTint: s.colorTint,
+    teacher: s.teacher,
+    room: s.room,
+    target: s.target,
+    type: s.type,
+    initialPresent: s.initialPresent,
+    initialAbsent: s.initialAbsent,
+    startDate: s.startDate,
+    archived: Boolean(s.archived),
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+    deletedAt: s.deletedAt,
+  };
+}
+
+function slotToOutboxData(sl: ClassSlotRow): Record<string, unknown> {
+  return {
+    clientId: sl.clientId,
+    subjectClientId: sl.subjectClientId,
+    weekday: sl.weekday,
+    startTime: sl.startTime,
+    endTime: sl.endTime,
+    updatedAt: sl.updatedAt,
+    deletedAt: sl.deletedAt,
+  };
+}
+
+function recordToOutboxData(r: AttendanceRecordRow): Record<string, unknown> {
+  return {
+    clientId: r.clientId,
+    subjectClientId: r.subjectClientId,
+    slotClientId: r.slotClientId,
+    date: r.date,
+    status: r.status,
+    isExtra: Boolean(r.isExtra),
+    note: r.note,
+    updatedAt: r.updatedAt,
+    deletedAt: r.deletedAt,
+  };
+}
+
+function holidayToOutboxData(h: HolidayRow): Record<string, unknown> {
+  return {
+    clientId: h.clientId,
+    date: h.date,
+    reason: h.reason,
+    updatedAt: h.updatedAt,
+    deletedAt: h.deletedAt,
+  };
+}
+
+function enqueueOutboxInStore(
+  store: WebStoreData,
+  entity: SyncEntityType,
+  clientId: string,
+  op: SyncOpType,
+  data: Record<string, unknown>,
+  updatedAt: number
+): void {
+  const existingIdx = store.syncOutbox.findIndex((item) => item.clientId === clientId);
+  const existing = existingIdx >= 0 ? store.syncOutbox[existingIdx] : undefined;
+  const item: SyncOutboxItem = {
+    opId: generateUuid(),
+    entity,
+    clientId,
+    op,
+    data,
+    updatedAt: existing ? Math.max(existing.updatedAt, updatedAt) : updatedAt,
+  };
+  if (existingIdx >= 0) {
+    store.syncOutbox.splice(existingIdx, 1);
+  }
+  store.syncOutbox.push(item);
+}
 
 function computeNextIds(data: {
   subjects: { id: number }[];
@@ -125,8 +210,9 @@ export function migrateWebStorageData(
         schemaVersion: 2,
         nextIds: computeNextIds({ ...normalized, nextIds: parsed.nextIds }),
         ...normalized,
+        syncOutbox: Array.isArray(parsed.syncOutbox) ? parsed.syncOutbox : [],
       };
-      if (parsed.schemaVersion !== 2) {
+      if (parsed.schemaVersion !== 2 || !Array.isArray(parsed.syncOutbox)) {
         storage.setItem(STORAGE_KEY_V2, JSON.stringify(result));
       }
       return result;
@@ -161,6 +247,7 @@ export function migrateWebStorageData(
         schemaVersion: 2,
         nextIds: computeNextIds({ ...normalized, nextIds: parsedV1.nextIds }),
         ...normalized,
+        syncOutbox: [],
       };
       storage.setItem(STORAGE_KEY_V2, JSON.stringify(upgraded));
       return upgraded;
@@ -200,6 +287,60 @@ export function resetWebStoreCache(): void {
   cachedStore = null;
 }
 
+export function getOutboxItems(limit = 200): SyncOutboxItem[] {
+  const store = readStore();
+  return [...store.syncOutbox]
+    .sort((a, b) => a.updatedAt - b.updatedAt || a.opId.localeCompare(b.opId))
+    .slice(0, limit);
+}
+
+export function getOutboxCount(): number {
+  return readStore().syncOutbox.length;
+}
+
+export function getUnackedOutboxClientIds(): Set<string> {
+  return new Set(readStore().syncOutbox.map((item) => item.clientId));
+}
+
+export function removeOutboxOpsByIds(opIds: string[]): void {
+  if (opIds.length === 0) return;
+  const store = readStore();
+  const idSet = new Set(opIds);
+  store.syncOutbox = store.syncOutbox.filter((item) => !idSet.has(item.opId));
+  writeStore(store);
+}
+
+export function clearOutbox(): void {
+  const store = readStore();
+  store.syncOutbox = [];
+  writeStore(store);
+}
+
+export function enqueueAllActiveToOutbox(): void {
+  const store = readStore();
+  for (const s of store.subjects) {
+    if (s.deletedAt === null) {
+      enqueueOutboxInStore(store, 'subject', s.clientId, 'upsert', subjectToOutboxData(s), s.updatedAt);
+    }
+  }
+  for (const sl of store.classSlots) {
+    if (sl.deletedAt === null) {
+      enqueueOutboxInStore(store, 'class_slot', sl.clientId, 'upsert', slotToOutboxData(sl), sl.updatedAt);
+    }
+  }
+  for (const r of store.attendanceRecords) {
+    if (r.deletedAt === null) {
+      enqueueOutboxInStore(store, 'attendance_record', r.clientId, 'upsert', recordToOutboxData(r), r.updatedAt);
+    }
+  }
+  for (const h of store.holidays) {
+    if (h.deletedAt === null) {
+      enqueueOutboxInStore(store, 'holiday', h.clientId, 'upsert', holidayToOutboxData(h), h.updatedAt);
+    }
+  }
+  writeStore(store);
+}
+
 export function getAllSubjects(includeArchived = false): SubjectRow[] {
   const store = readStore();
   const active = store.subjects.filter((s) => s.deletedAt === null);
@@ -232,6 +373,14 @@ export function insertSubject(data: CreateSubjectInput): SubjectRow {
     deletedAt: data.deletedAt ?? null,
   };
   store.subjects.push(row);
+  enqueueOutboxInStore(
+    store,
+    'subject',
+    row.clientId,
+    'upsert',
+    subjectToOutboxData(row),
+    row.updatedAt
+  );
   writeStore(store);
   return row;
 }
@@ -243,33 +392,72 @@ export function updateSubject(
   const store = readStore();
   const idx = store.subjects.findIndex((s) => s.id === id && s.deletedAt === null);
   if (idx === -1) return undefined;
-  store.subjects[idx] = {
+  const updated: SubjectRow = {
     ...store.subjects[idx],
     ...data,
     updatedAt: data.updatedAt ?? Date.now(),
   };
+  store.subjects[idx] = updated;
+  enqueueOutboxInStore(
+    store,
+    'subject',
+    updated.clientId,
+    'upsert',
+    subjectToOutboxData(updated),
+    updated.updatedAt
+  );
   writeStore(store);
-  return store.subjects[idx];
+  return updated;
 }
 
 export function deleteSubject(id: number): void {
   const store = readStore();
   const now = Date.now();
-  store.subjects = store.subjects.map((s) =>
-    s.id === id && s.deletedAt === null
-      ? { ...s, deletedAt: now, updatedAt: now }
-      : s
-  );
-  store.classSlots = store.classSlots.map((sl) =>
-    sl.subjectId === id && sl.deletedAt === null
-      ? { ...sl, deletedAt: now, updatedAt: now }
-      : sl
-  );
-  store.attendanceRecords = store.attendanceRecords.map((r) =>
-    r.subjectId === id && r.deletedAt === null
-      ? { ...r, deletedAt: now, updatedAt: now }
-      : r
-  );
+  store.attendanceRecords = store.attendanceRecords.map((r) => {
+    if (r.subjectId === id && r.deletedAt === null) {
+      const tombstoned = { ...r, deletedAt: now, updatedAt: now };
+      enqueueOutboxInStore(
+        store,
+        'attendance_record',
+        tombstoned.clientId,
+        'delete',
+        recordToOutboxData(tombstoned),
+        now
+      );
+      return tombstoned;
+    }
+    return r;
+  });
+  store.classSlots = store.classSlots.map((sl) => {
+    if (sl.subjectId === id && sl.deletedAt === null) {
+      const tombstoned = { ...sl, deletedAt: now, updatedAt: now };
+      enqueueOutboxInStore(
+        store,
+        'class_slot',
+        tombstoned.clientId,
+        'delete',
+        slotToOutboxData(tombstoned),
+        now
+      );
+      return tombstoned;
+    }
+    return sl;
+  });
+  store.subjects = store.subjects.map((s) => {
+    if (s.id === id && s.deletedAt === null) {
+      const tombstoned = { ...s, deletedAt: now, updatedAt: now };
+      enqueueOutboxInStore(
+        store,
+        'subject',
+        tombstoned.clientId,
+        'delete',
+        subjectToOutboxData(tombstoned),
+        now
+      );
+      return tombstoned;
+    }
+    return s;
+  });
   writeStore(store);
 }
 
@@ -284,11 +472,21 @@ export function unarchiveSubject(id: number): void {
 export function archiveAllSubjects(): void {
   const store = readStore();
   const now = Date.now();
-  store.subjects = store.subjects.map((s) =>
-    s.deletedAt === null && !s.archived
-      ? { ...s, archived: true, updatedAt: now }
-      : s
-  );
+  store.subjects = store.subjects.map((s) => {
+    if (s.deletedAt === null && !s.archived) {
+      const updated = { ...s, archived: true, updatedAt: now };
+      enqueueOutboxInStore(
+        store,
+        'subject',
+        updated.clientId,
+        'upsert',
+        subjectToOutboxData(updated),
+        now
+      );
+      return updated;
+    }
+    return s;
+  });
   writeStore(store);
 }
 
@@ -331,6 +529,14 @@ export function insertSlot(data: CreateSlotInput): ClassSlotRow {
     deletedAt: data.deletedAt ?? null,
   };
   store.classSlots.push(row);
+  enqueueOutboxInStore(
+    store,
+    'class_slot',
+    row.clientId,
+    'upsert',
+    slotToOutboxData(row),
+    row.updatedAt
+  );
   writeStore(store);
   return row;
 }
@@ -338,22 +544,42 @@ export function insertSlot(data: CreateSlotInput): ClassSlotRow {
 export function deleteSlot(id: number): void {
   const store = readStore();
   const now = Date.now();
-  store.classSlots = store.classSlots.map((s) =>
-    s.id === id && s.deletedAt === null
-      ? { ...s, deletedAt: now, updatedAt: now }
-      : s
-  );
+  store.classSlots = store.classSlots.map((s) => {
+    if (s.id === id && s.deletedAt === null) {
+      const tombstoned = { ...s, deletedAt: now, updatedAt: now };
+      enqueueOutboxInStore(
+        store,
+        'class_slot',
+        tombstoned.clientId,
+        'delete',
+        slotToOutboxData(tombstoned),
+        now
+      );
+      return tombstoned;
+    }
+    return s;
+  });
   writeStore(store);
 }
 
 export function deleteSlotsForSubject(subjectId: number): void {
   const store = readStore();
   const now = Date.now();
-  store.classSlots = store.classSlots.map((s) =>
-    s.subjectId === subjectId && s.deletedAt === null
-      ? { ...s, deletedAt: now, updatedAt: now }
-      : s
-  );
+  store.classSlots = store.classSlots.map((s) => {
+    if (s.subjectId === subjectId && s.deletedAt === null) {
+      const tombstoned = { ...s, deletedAt: now, updatedAt: now };
+      enqueueOutboxInStore(
+        store,
+        'class_slot',
+        tombstoned.clientId,
+        'delete',
+        slotToOutboxData(tombstoned),
+        now
+      );
+      return tombstoned;
+    }
+    return s;
+  });
   writeStore(store);
 }
 
@@ -382,7 +608,16 @@ export function replaceSlotsForSubject(
       keptExistingKeys.add(k);
       return s;
     }
-    return { ...s, deletedAt: now, updatedAt: now };
+    const tombstoned = { ...s, deletedAt: now, updatedAt: now };
+    enqueueOutboxInStore(
+      store,
+      'class_slot',
+      tombstoned.clientId,
+      'delete',
+      slotToOutboxData(tombstoned),
+      now
+    );
+    return tombstoned;
   });
 
   const seenNew = new Set<string>();
@@ -390,7 +625,7 @@ export function replaceSlotsForSubject(
     const k = slotKey(slot);
     if (keptExistingKeys.has(k) || seenNew.has(k)) continue;
     seenNew.add(k);
-    store.classSlots.push({
+    const created: ClassSlotRow = {
       id: store.nextIds.classSlots++,
       clientId: generateUuid(),
       subjectId,
@@ -400,7 +635,16 @@ export function replaceSlotsForSubject(
       endTime: slot.endTime,
       updatedAt: now,
       deletedAt: null,
-    });
+    };
+    store.classSlots.push(created);
+    enqueueOutboxInStore(
+      store,
+      'class_slot',
+      created.clientId,
+      'upsert',
+      slotToOutboxData(created),
+      now
+    );
   }
   writeStore(store);
 }
@@ -455,15 +699,24 @@ export function upsertRecord(data: UpsertRecordInput): AttendanceRecordRow {
       );
 
   if (idx !== -1) {
-    store.attendanceRecords[idx] = {
+    const updated: AttendanceRecordRow = {
       ...store.attendanceRecords[idx],
       status: data.status,
       note: data.note ?? store.attendanceRecords[idx].note ?? '',
       updatedAt: now,
       deletedAt: null,
     };
+    store.attendanceRecords[idx] = updated;
+    enqueueOutboxInStore(
+      store,
+      'attendance_record',
+      updated.clientId,
+      'upsert',
+      recordToOutboxData(updated),
+      now
+    );
     writeStore(store);
-    return store.attendanceRecords[idx];
+    return updated;
   }
 
   const subjectRow = store.subjects.find(
@@ -495,6 +748,14 @@ export function upsertRecord(data: UpsertRecordInput): AttendanceRecordRow {
     deletedAt: data.deletedAt ?? null,
   };
   store.attendanceRecords.push(row);
+  enqueueOutboxInStore(
+    store,
+    'attendance_record',
+    row.clientId,
+    'upsert',
+    recordToOutboxData(row),
+    now
+  );
   writeStore(store);
   return row;
 }
@@ -509,24 +770,43 @@ export function updateRecordById(
     (r) => r.id === id && r.deletedAt === null
   );
   if (idx === -1) return undefined;
-  store.attendanceRecords[idx] = {
+  const updated: AttendanceRecordRow = {
     ...store.attendanceRecords[idx],
     status,
     ...(note !== undefined ? { note } : {}),
     updatedAt: Date.now(),
   };
+  store.attendanceRecords[idx] = updated;
+  enqueueOutboxInStore(
+    store,
+    'attendance_record',
+    updated.clientId,
+    'upsert',
+    recordToOutboxData(updated),
+    updated.updatedAt
+  );
   writeStore(store);
-  return store.attendanceRecords[idx];
+  return updated;
 }
 
 export function deleteRecord(id: number): void {
   const store = readStore();
   const now = Date.now();
-  store.attendanceRecords = store.attendanceRecords.map((r) =>
-    r.id === id && r.deletedAt === null
-      ? { ...r, deletedAt: now, updatedAt: now }
-      : r
-  );
+  store.attendanceRecords = store.attendanceRecords.map((r) => {
+    if (r.id === id && r.deletedAt === null) {
+      const tombstoned = { ...r, deletedAt: now, updatedAt: now };
+      enqueueOutboxInStore(
+        store,
+        'attendance_record',
+        tombstoned.clientId,
+        'delete',
+        recordToOutboxData(tombstoned),
+        now
+      );
+      return tombstoned;
+    }
+    return r;
+  });
   writeStore(store);
 }
 
@@ -570,6 +850,14 @@ export function insertHoliday(date: string, reason: string): HolidayRow {
   if (existing) {
     existing.reason = reason;
     existing.updatedAt = now;
+    enqueueOutboxInStore(
+      store,
+      'holiday',
+      existing.clientId,
+      'upsert',
+      holidayToOutboxData(existing),
+      now
+    );
     writeStore(store);
     return existing;
   }
@@ -582,6 +870,14 @@ export function insertHoliday(date: string, reason: string): HolidayRow {
     deletedAt: null,
   };
   store.holidays.push(row);
+  enqueueOutboxInStore(
+    store,
+    'holiday',
+    row.clientId,
+    'upsert',
+    holidayToOutboxData(row),
+    now
+  );
   writeStore(store);
   return row;
 }
@@ -589,11 +885,21 @@ export function insertHoliday(date: string, reason: string): HolidayRow {
 export function deleteHoliday(id: number): void {
   const store = readStore();
   const now = Date.now();
-  store.holidays = store.holidays.map((h) =>
-    h.id === id && h.deletedAt === null
-      ? { ...h, deletedAt: now, updatedAt: now }
-      : h
-  );
+  store.holidays = store.holidays.map((h) => {
+    if (h.id === id && h.deletedAt === null) {
+      const tombstoned = { ...h, deletedAt: now, updatedAt: now };
+      enqueueOutboxInStore(
+        store,
+        'holiday',
+        tombstoned.clientId,
+        'delete',
+        holidayToOutboxData(tombstoned),
+        now
+      );
+      return tombstoned;
+    }
+    return h;
+  });
   writeStore(store);
 }
 
@@ -611,17 +917,34 @@ export function markDateRangeAsHoliday(
       (h) => h.date === dateStr && h.deletedAt === null
     );
     if (!existing) {
-      store.holidays.push({
+      const created: HolidayRow = {
         id: store.nextIds.holidays++,
         clientId: generateUuid(),
         date: dateStr,
         reason,
         updatedAt: now,
         deletedAt: null,
-      });
+      };
+      store.holidays.push(created);
+      enqueueOutboxInStore(
+        store,
+        'holiday',
+        created.clientId,
+        'upsert',
+        holidayToOutboxData(created),
+        now
+      );
     } else if (reason && existing.reason !== reason) {
       existing.reason = reason;
       existing.updatedAt = now;
+      enqueueOutboxInStore(
+        store,
+        'holiday',
+        existing.clientId,
+        'upsert',
+        holidayToOutboxData(existing),
+        now
+      );
     }
   }
   writeStore(store);
@@ -635,7 +958,7 @@ export function purgeAckedTombstones(options?: {
   const store = readStore();
   const now = options?.now ?? Date.now();
   const cutoff = now - (options?.maxAgeMs ?? TOMBSTONE_RETENTION_MS);
-  const unacked = options?.unackedClientIds ?? new Set<string>();
+  const unacked = options?.unackedClientIds ?? getUnackedOutboxClientIds();
   let purged = 0;
 
   const isExpiredAndAcked = (row: { deletedAt: number | null; clientId: string }) =>
@@ -715,13 +1038,40 @@ export function exportAllData(): DatabaseBackupPayload {
   };
 }
 
-export function restoreAllData(payload: DatabaseBackupPayload): void {
+export function restoreAllData(
+  payload: DatabaseBackupPayload,
+  options?: { enqueueOutbox?: boolean }
+): void {
   const normalized = backfillSnapshotToV2(payload);
-  writeStore({
+  const store: WebStoreData = {
     schemaVersion: 2,
     nextIds: computeNextIds(normalized),
     ...normalized,
-  });
+    syncOutbox: options?.enqueueOutbox ? [] : readStore().syncOutbox,
+  };
+  if (options?.enqueueOutbox) {
+    for (const s of store.subjects) {
+      if (s.deletedAt === null) {
+        enqueueOutboxInStore(store, 'subject', s.clientId, 'upsert', subjectToOutboxData(s), s.updatedAt);
+      }
+    }
+    for (const sl of store.classSlots) {
+      if (sl.deletedAt === null) {
+        enqueueOutboxInStore(store, 'class_slot', sl.clientId, 'upsert', slotToOutboxData(sl), sl.updatedAt);
+      }
+    }
+    for (const r of store.attendanceRecords) {
+      if (r.deletedAt === null) {
+        enqueueOutboxInStore(store, 'attendance_record', r.clientId, 'upsert', recordToOutboxData(r), r.updatedAt);
+      }
+    }
+    for (const h of store.holidays) {
+      if (h.deletedAt === null) {
+        enqueueOutboxInStore(store, 'holiday', h.clientId, 'upsert', holidayToOutboxData(h), h.updatedAt);
+      }
+    }
+  }
+  writeStore(store);
 }
 
 export function clearAllData(): void {

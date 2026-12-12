@@ -110,6 +110,19 @@ function createV2TablesSql(suffix = ''): string {
   `;
 }
 
+function createOutboxTableSql(): string {
+  return `
+    CREATE TABLE IF NOT EXISTS sync_outbox (
+      op_id TEXT PRIMARY KEY NOT NULL,
+      entity TEXT NOT NULL CHECK(entity IN ('subject', 'class_slot', 'attendance_record', 'holiday')),
+      client_id TEXT NOT NULL UNIQUE,
+      op TEXT NOT NULL CHECK(op IN ('upsert', 'delete')),
+      data TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `;
+}
+
 function createV2Indexes(sqlite: SqliteExecutor): void {
   sqlite.execSync(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_active_slot_date
@@ -118,6 +131,7 @@ function createV2Indexes(sqlite: SqliteExecutor): void {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_holidays_active_date
       ON holidays(date)
       WHERE deleted_at IS NULL;
+    ${createOutboxTableSql()}
   `);
 }
 
